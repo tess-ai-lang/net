@@ -1,14 +1,13 @@
 // Tess.Net — 源码统一入口模块（面向对象 API，供源码导入与测试使用）
 //
-// 用法：import "lib/net/net.tess" as net;
-// 说明：正式消费方式为 deploy/build.ps1 生成的 L2 插件包：
-//   宿主在 tess.toml 声明 [plugins.tess_net]（abi + source）后，源码写
+// 用法：import "src/net/net.tess" as net;
+// 说明：正式消费方式为 deploy/build.ps1 生成的 L2 插件 .tlb（输出到 dist/）：
+//   宿主在 tess.toml 声明 [plugins.tess_net]（tlb 引用）后，源码写
 //   `import plugin::tess_net;`，调用扁平导出 API（Int 句柄 + 载荷句柄）。
-// 设计：对外暴露与平台后端完全一致的公开 API；底层后端在打包时按宿主平台组装
-// （Windows 为 win.tess，Linux 为 posix.tess），入口内部在运行期通过环境变量判定
+// 设计：对外暴露与平台后端完全一致的公开 API；入口内部在运行期通过环境变量判定
 // 平台类型，与当前后端不匹配时返回 `unsupported platform:` 错误。
 // 说明：Tess 无编译期条件分支且 extern 静态绑定，同一编译单元无法同时链接双后端，
-// 因此当前源文件以 win.tess 作为后端；其它平台由 deploy/build.ps1 组装对应平台插件包。
+// 因此当前源文件以 win.tess 作为后端；其它平台由 deploy/build.ps1 按平台组装插件包。
 
 import "win.tess" as backend;
 

@@ -1,114 +1,100 @@
-// Tess.Net — Linux x86-64 后端（libc.so.6）
+// Tess.Net — Windows x86-64 后端（ws2_32.dll + kernel32.dll）
 //
-// 用法：import "lib/net/posix.tess" as net;
-// 与 win.tess 保持完全一致的公开 API（结构体、方法、自由函数签名）。
-// 注意：本后端按 Linux x86-64 / glibc 结构布局与 ABI 编写，在 Windows 宿主上无法实测，
-// 请在 Linux x86-64 上执行 tests/net_posix_test.tess 验证。
+// 用法：import "src/net/win.tess" as net;
+// 设计：句柄结构体 + 方法式 API；阻塞/超时统一由 select 实现；错误统一 Result<T, Error>，
+// 错误消息以类别前缀约定（timeout: / connection refused: / ...），可用 is_timeout 等判定。
+// 注意：Tess 无析构函数，句柄需显式调用 close(&var handle) 释放（关闭后幂等且不再调用 WSACleanup）。
 
 import std::string;
 import "common.tess" as common;
 
-// ---- libc（Linux 默认 extern 库为 libc.so.6） ----
-extern fn malloc(size: Int) -> Int;
-extern fn free(pointer: Int) -> Unit;
-extern fn __errno_location() -> Int;
-extern fn clock_gettime(clock_id: Int, time_spec: Int) -> Int;
+// ---- kernel32（默认库） ----
+extern fn GetProcessHeap() -> Int;
+extern fn HeapAlloc(heap: Int, flags: Int, bytes: Int) -> Int;
+extern fn HeapFree(heap: Int, flags: Int, memory: Int) -> Int;
+extern fn GetTickCount64() -> Int;
 
-extern fn socket(family: Int, kind: Int, protocol: Int) -> Int;
-extern fn connect(sock: Int, address: Int, address_len: Int) -> Int;
-extern fn bind(sock: Int, address: Int, address_len: Int) -> Int;
-extern fn listen(sock: Int, backlog: Int) -> Int;
-extern fn accept(sock: Int, address: Int, address_len: Int) -> Int;
-extern fn send(sock: Int, buffer: Int, length: Int, flags: Int) -> Int;
-extern fn recv(sock: Int, buffer: Int, length: Int, flags: Int) -> Int;
-extern fn sendto(sock: Int, buffer: Int, length: Int, flags: Int, to: Int, to_len: Int,) -> Int;
-extern fn recvfrom(sock: Int, buffer: Int, length: Int, flags: Int, from: Int, from_len: Int,) -> Int;
-extern fn close(sock: Int) -> Int;
-extern fn shutdown(sock: Int, how: Int) -> Int;
-extern fn setsockopt(sock: Int, level: Int, name: Int, value: Int, value_len: Int,) -> Int;
-extern fn getsockopt(sock: Int, level: Int, name: Int, value: Int, value_len: Int,) -> Int;
-extern fn getsockname(sock: Int, name: Int, name_len: Int) -> Int;
-extern fn getpeername(sock: Int, name: Int, name_len: Int) -> Int;
-extern fn ioctl(sock: Int, request: Int, arg: Int) -> Int;
-extern fn poll(fds: Int, nfds: Int, timeout_ms: Int) -> Int;
-extern fn getaddrinfo(node: Int, service: Int, hints: Int, result: Int) -> Int;
-extern fn freeaddrinfo(info: Int) -> Unit;
+// ---- ws2_32 ----
+extern "ws2_32.dll" fn WSAStartup(version: Int, data: Int) -> Int;
+extern "ws2_32.dll" fn WSACleanup() -> Int;
+extern "ws2_32.dll" fn WSAGetLastError() -> Int;
+extern "ws2_32.dll" fn socket(family: Int, kind: Int, protocol: Int) -> Int;
+extern "ws2_32.dll" fn connect(sock: Int, address: Int, address_len: Int) -> Int;
+extern "ws2_32.dll" fn bind(sock: Int, address: Int, address_len: Int) -> Int;
+extern "ws2_32.dll" fn listen(sock: Int, backlog: Int) -> Int;
+extern "ws2_32.dll" fn accept(sock: Int, address: Int, address_len: Int) -> Int;
+extern "ws2_32.dll" fn send(sock: Int, buffer: Int, length: Int, flags: Int) -> Int;
+extern "ws2_32.dll" fn recv(sock: Int, buffer: Int, length: Int, flags: Int) -> Int;
+extern "ws2_32.dll" fn sendto(sock: Int, buffer: Int, length: Int, flags: Int, to: Int, to_len: Int,) -> Int;
+extern "ws2_32.dll" fn recvfrom(sock: Int, buffer: Int, length: Int, flags: Int, from: Int, from_len: Int,) -> Int;
+extern "ws2_32.dll" fn closesocket(sock: Int) -> Int;
+extern "ws2_32.dll" fn shutdown(sock: Int, how: Int) -> Int;
+extern "ws2_32.dll" fn setsockopt(sock: Int, level: Int, name: Int, value: Int, value_len: Int,) -> Int;
+extern "ws2_32.dll" fn getsockopt(sock: Int, level: Int, name: Int, value: Int, value_len: Int,) -> Int;
+extern "ws2_32.dll" fn getsockname(sock: Int, name: Int, name_len: Int) -> Int;
+extern "ws2_32.dll" fn getpeername(sock: Int, name: Int, name_len: Int) -> Int;
+extern "ws2_32.dll" fn ioctlsocket(sock: Int, cmd: Int, arg: Int) -> Int;
+extern "ws2_32.dll" fn select(nfds: Int, readfds: Int, writefds: Int, exceptfds: Int, timeout: Int,) -> Int;
+extern "ws2_32.dll" fn getaddrinfo(node: Int, service: Int, hints: Int, result: Int) -> Int;
+extern "ws2_32.dll" fn freeaddrinfo(info: Int) -> Unit;
 
-// ---- 常量（Linux x86-64 / glibc） ----
+// ---- 常量 ----
 pub const DEFAULT_BACKLOG: Int = 128;
 pub const MAX_BUFFER_SIZE: Int = 16777216;
 
 const AF_INET: Int = 2;
-const AF_INET6: Int = 10;
+const AF_INET6: Int = 23;
 const AF_UNSPEC: Int = 0;
 const SOCK_STREAM: Int = 1;
 const SOCK_DGRAM: Int = 2;
 const PROTO_TCP: Int = 6;
 const PROTO_UDP: Int = 17;
-const SOL_SOCKET: Int = 1;
-const SO_REUSEADDR: Int = 2;
-const SO_ERROR: Int = 4;
-const SO_BROADCAST: Int = 6;
-const SO_KEEPALIVE: Int = 9;
+const SOL_SOCKET: Int = 0xFFFF;
+const SO_REUSEADDR: Int = 4;
+const SO_KEEPALIVE: Int = 8;
+const SO_BROADCAST: Int = 0x20;
+const SO_ERROR: Int = 0x1007;
 const IPPROTO_TCP: Int = 6;
 const TCP_NODELAY: Int = 1;
-const FIONBIO: Int = 0x5421;
-const SHUT_RD: Int = 0;
-const SHUT_WR: Int = 1;
-const SHUT_RDWR: Int = 2;
-const MSG_NOSIGNAL: Int = 0x4000;
+const FIONBIO: Int = 0x8004667E;
+const SD_RECEIVE: Int = 0;
+const SD_SEND: Int = 1;
+const SD_BOTH: Int = 2;
 const AI_PASSIVE: Int = 1;
-const POLLIN: Int = 1;
-const POLLOUT: Int = 4;
-const CLOCK_MONOTONIC: Int = 1;
 
-const EPERM: Int = 1;
-const EINTR: Int = 4;
-const EBADF: Int = 9;
-const EAGAIN: Int = 11;
-const ENOMEM: Int = 12;
-const EACCES: Int = 13;
-const EFAULT: Int = 14;
-const EINVAL: Int = 22;
-const EMFILE: Int = 24;
-const EPIPE: Int = 32;
-const ENOTSOCK: Int = 88;
-const EDESTADDRREQ: Int = 89;
-const EMSGSIZE: Int = 90;
-const EPROTOTYPE: Int = 91;
-const ENOPROTOOPT: Int = 92;
-const EPROTONOSUPPORT: Int = 93;
-const EOPNOTSUPP: Int = 95;
-const EAFNOSUPPORT: Int = 97;
-const EADDRINUSE: Int = 98;
-const EADDRNOTAVAIL: Int = 99;
-const ENETDOWN: Int = 100;
-const ENETUNREACH: Int = 101;
-const ENETRESET: Int = 102;
-const ECONNABORTED: Int = 103;
-const ECONNRESET: Int = 104;
-const ENOBUFS: Int = 105;
-const EISCONN: Int = 106;
-const ENOTCONN: Int = 107;
-const ESHUTDOWN: Int = 108;
-const ETIMEDOUT: Int = 110;
-const ECONNREFUSED: Int = 111;
-const EHOSTDOWN: Int = 112;
-const EHOSTUNREACH: Int = 113;
-const EALREADY: Int = 114;
-const EINPROGRESS: Int = 115;
-
-const EAI_BADFLAGS: Int = 0 - 1;
-const EAI_NONAME: Int = 0 - 2;
-const EAI_AGAIN: Int = 0 - 3;
-const EAI_FAIL: Int = 0 - 4;
-const EAI_NODATA: Int = 0 - 5;
-const EAI_FAMILY: Int = 0 - 6;
-const EAI_SOCKTYPE: Int = 0 - 7;
-const EAI_SERVICE: Int = 0 - 8;
-const EAI_ADDRFAMILY: Int = 0 - 9;
-const EAI_MEMORY: Int = 0 - 10;
-const EAI_SYSTEM: Int = 0 - 11;
+const WSAEINTR: Int = 10004;
+const WSAEACCES: Int = 10013;
+const WSAEFAULT: Int = 10014;
+const WSAEINVAL: Int = 10022;
+const WSAEMFILE: Int = 10024;
+const WSAEWOULDBLOCK: Int = 10035;
+const WSAEINPROGRESS: Int = 10036;
+const WSAEALREADY: Int = 10037;
+const WSAENOTSOCK: Int = 10038;
+const WSAEDESTADDRREQ: Int = 10039;
+const WSAEMSGSIZE: Int = 10040;
+const WSAEPROTOTYPE: Int = 10041;
+const WSAEPROTONOSUPPORT: Int = 10043;
+const WSAEOPNOTSUPP: Int = 10045;
+const WSAEADDRINUSE: Int = 10048;
+const WSAEADDRNOTAVAIL: Int = 10049;
+const WSAENETDOWN: Int = 10050;
+const WSAENETUNREACH: Int = 10051;
+const WSAENETRESET: Int = 10052;
+const WSAECONNABORTED: Int = 10053;
+const WSAECONNRESET: Int = 10054;
+const WSAENOBUFS: Int = 10055;
+const WSAEISCONN: Int = 10056;
+const WSAENOTCONN: Int = 10057;
+const WSAESHUTDOWN: Int = 10058;
+const WSAETIMEDOUT: Int = 10060;
+const WSAECONNREFUSED: Int = 10061;
+const WSAEHOSTDOWN: Int = 10064;
+const WSAEHOSTUNREACH: Int = 10065;
+const WSAHOST_NOT_FOUND: Int = 11001;
+const WSATRY_AGAIN: Int = 11002;
+const WSANO_RECOVERY: Int = 11003;
+const WSANO_DATA: Int = 11004;
 
 // ---- 公共类型 ----
 
@@ -173,15 +159,14 @@ fn invalid_argument_message(detail: String) -> String {
 }
 
 pub fn alloc_zero(size: Int) -> Int {
+    var heap: Int = 0;
     var ptr: Int = 0;
     unsafe {
-        ptr = malloc(size);
+        heap = GetProcessHeap();
+        if (heap != 0) {
+            ptr = HeapAlloc(heap, 8, size);
+        }
     };
-    if (ptr != 0) {
-        unsafe {
-            memset(ptr, 0, size);
-        };
-    }
     return ptr;
 }
 
@@ -189,161 +174,161 @@ pub fn free_mem(ptr: Int) -> Unit {
     if (ptr == 0) {
         return;
     }
+    var heap: Int = 0;
     unsafe {
-        free(ptr);
+        heap = GetProcessHeap();
+        if (heap != 0) {
+            HeapFree(heap, 0, ptr);
+        }
     };
     return;
 }
 
 fn now_ms() -> Int {
-    let ts = alloc_zero(16);
-    if (ts == 0) {
-        return 0;
-    }
-    var rc: Int = 0;
+    var ticks: Int = 0;
     unsafe {
-        rc = clock_gettime(CLOCK_MONOTONIC, ts);
+        ticks = GetTickCount64();
     };
-    var ms: Int = 0;
-    if (rc == 0) {
-        ms = common::load_ptr(ts, 0) * 1000 + common::load_ptr(ts, 8) / 1000000;
-    }
-    free_mem(ts);
-    return ms;
+    return ticks;
 }
 
 fn close_socket(sock: Int) -> Unit {
     if (sock >= 0) {
         unsafe {
-            close(sock);
+            closesocket(sock);
         };
     }
     return;
 }
 
-fn net_start() -> Result<Unit, Error> {
+fn wsa_start() -> Result<Unit, Error> {
+    let data = alloc_zero(400);
+    if (data == 0) {
+        return err(Error::new(out_of_memory_message()));
+    }
+    var rc: Int = 0;
+    unsafe {
+        rc = WSAStartup(0x0202, data);
+    };
+    free_mem(data);
+    if (rc != 0) {
+        return err(Error::new(map_error("WSAStartup", rc)));
+    }
     return ok(());
 }
 
-fn net_stop() -> Unit {
+fn wsa_stop() -> Unit {
+    unsafe {
+        WSACleanup();
+    };
     return;
 }
 
 // ---- 内部：错误映射 ----
 
-fn kind_of_errno(code: Int) -> String {
-    if (code == ETIMEDOUT) {
+fn kind_of_os(code: Int) -> String {
+    if (code == WSAETIMEDOUT) {
         return "timeout";
     }
-    if (code == EAGAIN || code == EINPROGRESS || code == EALREADY) {
+    if (code == WSAEWOULDBLOCK || code == WSAEINPROGRESS || code == WSAEALREADY) {
         return "would block";
     }
-    if (code == ECONNREFUSED) {
+    if (code == WSAECONNREFUSED) {
         return "connection refused";
     }
-    if (code == ECONNRESET || code == ECONNABORTED || code == ENETRESET || code == EPIPE) {
+    if (code == WSAECONNRESET || code == WSAECONNABORTED || code == WSAENETRESET) {
         return "connection reset";
     }
-    if (code == EADDRINUSE) {
+    if (code == WSAEADDRINUSE) {
         return "address already in use";
     }
-    if (code == ENOTCONN || code == ESHUTDOWN || code == EISCONN || code == EBADF) {
+    if (code == WSAENOTCONN || code == WSAESHUTDOWN || code == WSAEISCONN) {
         return "closed";
     }
-    if (code == EACCES || code == EPERM) {
+    if (code == WSAEACCES) {
         return "permission denied";
     }
-    if (code == ENETUNREACH || code == ENETDOWN || code == EHOSTUNREACH || code == EHOSTDOWN) {
+    if (code == WSAENETUNREACH || code == WSAENETDOWN || code == WSAEHOSTUNREACH || code == WSAEHOSTDOWN) {
         return "network unreachable";
     }
-    if (code == EMSGSIZE) {
+    if (code == WSAEMSGSIZE) {
         return "message too long";
     }
-    if (code == ENOMEM || code == ENOBUFS || code == EMFILE) {
+    if (code == WSAENOBUFS || code == WSAEMFILE) {
         return "out of memory";
     }
-    if (code == EINVAL || code == EFAULT || code == EDESTADDRREQ || code == EPROTOTYPE || code == EPROTONOSUPPORT || code == EOPNOTSUPP || code == ENOTSOCK || code == EAFNOSUPPORT || code == ENOPROTOOPT) {
+    if (code == WSAEINVAL || code == WSAEFAULT || code == WSAEDESTADDRREQ || code == WSAEPROTOTYPE || code == WSAEPROTONOSUPPORT || code == WSAEOPNOTSUPP || code == WSAENOTSOCK) {
         return "invalid argument";
     }
-    if (code == EINTR) {
+    if (code == WSAEINTR) {
         return "interrupted";
+    }
+    if (code == WSAHOST_NOT_FOUND || code == WSANO_DATA || code == WSANO_RECOVERY) {
+        return "host not found";
+    }
+    if (code == WSATRY_AGAIN) {
+        return "temporary failure";
     }
     return "socket error";
 }
 
-fn map_errno(context: String, code: Int) -> String {
-    return format("{}: {} failed (errno={})", kind_of_errno(code), context, code);
+fn map_error(context: String, code: Int) -> String {
+    return format("{}: {} failed (os={})", kind_of_os(code), context, code);
 }
 
-fn map_eai(context: String, code: Int) -> String {
-    if (code == EAI_SYSTEM) {
-        let os_code = last_errno();
-        if (os_code > 0) {
-            return map_errno(context, os_code);
-        }
-        return format("socket error: {} failed (eai={})", context, code);
-    }
-    if (code == EAI_AGAIN) {
-        return format("temporary failure: {} failed (eai={})", context, code);
-    }
-    if (code == EAI_MEMORY) {
-        return format("out of memory: {} failed (eai={})", context, code);
-    }
-    if (code == EAI_BADFLAGS || code == EAI_FAMILY || code == EAI_SOCKTYPE || code == EAI_SERVICE) {
-        return format("invalid argument: {} failed (eai={})", context, code);
-    }
-    if (code == EAI_NONAME || code == EAI_NODATA || code == EAI_FAIL || code == EAI_ADDRFAMILY) {
-        return format("host not found: {} failed (eai={})", context, code);
-    }
-    return format("socket error: {} failed (eai={})", context, code);
-}
-
-fn last_errno() -> Int {
-    var ptr: Int = 0;
+fn last_wsa_error(context: String) -> String {
+    var code: Int = 0;
     unsafe {
-        ptr = __errno_location();
+        code = WSAGetLastError();
     };
-    if (ptr == 0) {
-        return 0;
-    }
-    return common::load_u32_le(ptr, 0);
+    return map_error(context, code);
 }
 
-fn last_errno_message(context: String) -> String {
-    return map_errno(context, last_errno());
-}
+// ---- 内部：select / 阻塞模式 / 选项 ----
 
-// ---- 内部：poll / 阻塞模式 / 选项 ----
-
-// 返回 1=就绪，0=超时，负数=-errno。
-fn poll_wait(sock: Int, want_read: Bool, timeout_ms: Int) -> Int {
-    let pfd = alloc_zero(8);
-    if (pfd == 0) {
-        return 0 - ENOMEM;
+// 返回 1=就绪，0=超时，负数=-系统错误码。
+fn select_wait(sock: Int, want_read: Bool, timeout_ms: Int) -> Int {
+    let fds = alloc_zero(520);
+    let tv = alloc_zero(8);
+    if (fds == 0 || tv == 0) {
+        free_mem(fds);
+        free_mem(tv);
+        return 0 - WSAENOBUFS;
     }
-    common::store_u32_le(pfd, 0, sock);
-    var events: Int = POLLOUT;
-    if (want_read) {
-        events = POLLIN;
-    }
-    common::store_u16_le(pfd, 4, events);
+    common::store_u32_le(fds, 0, 1);
+    common::store_ptr(fds, 8, sock);
+    let sec = timeout_ms / 1000;
+    let usec = (timeout_ms % 1000) * 1000;
+    common::store_u32_le(tv, 0, sec);
+    common::store_u32_le(tv, 4, usec);
     var rc: Int = 0;
-    unsafe {
-        rc = poll(pfd, 1, timeout_ms);
-    };
-    if (rc < 0) {
-        let code = last_errno();
-        free_mem(pfd);
-        if (code > 0) {
-            return 0 - code;
-        }
-        return 0 - 1;
+    if (want_read) {
+        unsafe {
+            rc = select(0, fds, 0, 0, tv);
+        };
+    } else {
+        unsafe {
+            rc = select(0, 0, fds, 0, tv);
+        };
     }
-    free_mem(pfd);
+    var os_code: Int = 0;
+    if (rc < 0) {
+        unsafe {
+            os_code = WSAGetLastError();
+        };
+    }
+    free_mem(fds);
+    free_mem(tv);
+    if (rc > 0) {
+        return 1;
+    }
     if (rc == 0) {
         return 0;
     }
-    return 1;
+    if (os_code > 0) {
+        return 0 - os_code;
+    }
+    return 0 - 1;
 }
 
 fn set_blocking_mode(sock: Int, blocking: Bool) -> Result<Unit, Error> {
@@ -358,10 +343,10 @@ fn set_blocking_mode(sock: Int, blocking: Bool) -> Result<Unit, Error> {
     common::store_u32_le(arg, 0, flag);
     var rc: Int = 0;
     unsafe {
-        rc = ioctl(sock, FIONBIO, arg);
+        rc = ioctlsocket(sock, FIONBIO, arg);
     };
     if (rc != 0) {
-        let msg = last_errno_message("ioctl");
+        let msg = last_wsa_error("ioctlsocket");
         free_mem(arg);
         return err(Error::new(msg));
     }
@@ -393,7 +378,7 @@ fn set_bool_option(sock: Int, level: Int, option: Int, enabled: Bool) -> Result<
         rc = setsockopt(sock, level, option, buf, 4);
     };
     if (rc != 0) {
-        let msg = last_errno_message("setsockopt");
+        let msg = last_wsa_error("setsockopt");
         free_mem(buf);
         return err(Error::new(msg));
     }
@@ -417,6 +402,8 @@ impl Lookup {
             unsafe {
                 freeaddrinfo(self.head);
             };
+        } else if (self.out != 0) {
+            // out 仅保存结果指针，无需释放
         }
         free_mem(self.hints);
         free_mem(self.node);
@@ -446,11 +433,17 @@ fn lookup_start(host: String, port: Int, sock_type: Int, passive: Bool, family: 
     if (host.len() > 0) {
         node = alloc_zero(host.len() + 1);
     }
-    if (hints == 0 || out == 0 || service == 0 || (host.len() > 0 && node == 0)) {
+    if (hints == 0 || out == 0 || service == 0) {
         free_mem(hints);
         free_mem(out);
         free_mem(service);
         free_mem(node);
+        return err(Error::new(out_of_memory_message()));
+    }
+    if (host.len() > 0 && node == 0) {
+        free_mem(hints);
+        free_mem(out);
+        free_mem(service);
         return err(Error::new(out_of_memory_message()));
     }
     var flags = 0;
@@ -470,7 +463,7 @@ fn lookup_start(host: String, port: Int, sock_type: Int, passive: Bool, family: 
         rc = getaddrinfo(node, service, hints, out);
     };
     if (rc != 0) {
-        let msg = map_eai("getaddrinfo", rc);
+        let msg = map_error("getaddrinfo", rc);
         free_mem(hints);
         free_mem(node);
         free_mem(service);
@@ -487,9 +480,8 @@ fn lookup_start(host: String, port: Int, sock_type: Int, passive: Bool, family: 
     });
 }
 
-// Linux x86-64 glibc addrinfo: ai_addr 偏移 24，ai_addrlen 偏移 16（u32），ai_next 偏移 40。
 fn entry_to_socket_addr(entry: Int) -> SocketAddr {
-    let addr_ptr = common::load_ptr(entry, 24);
+    let addr_ptr = common::load_ptr(entry, 32);
     let ip = common::sockaddr_ip(addr_ptr);
     let port = common::sockaddr_port(addr_ptr);
     return SocketAddr {
@@ -498,18 +490,7 @@ fn entry_to_socket_addr(entry: Int) -> SocketAddr {
     };
 }
 
-fn entry_addr_len(entry: Int) -> Int {
-    return common::load_u32_le(entry, 16);
-}
-
 // ---- 内部：套接字地址 ----
-
-fn if_peer_context(peer: Bool) -> String {
-    if (peer) {
-        return "getpeername";
-    }
-    return "getsockname";
-}
 
 fn socket_addr_of(sock: Int, peer: Bool) -> Result<SocketAddr, Error> {
     let addr = alloc_zero(128);
@@ -531,7 +512,8 @@ fn socket_addr_of(sock: Int, peer: Bool) -> Result<SocketAddr, Error> {
         };
     }
     if (rc != 0) {
-        let msg = last_errno_message(if_peer_context(peer));
+        let context = if_peer_context(peer);
+        let msg = last_wsa_error(context);
         free_mem(addr);
         free_mem(lenbuf);
         return err(Error::new(msg));
@@ -544,6 +526,13 @@ fn socket_addr_of(sock: Int, peer: Bool) -> Result<SocketAddr, Error> {
         ip: ip,
         port: port
     });
+}
+
+fn if_peer_context(peer: Bool) -> String {
+    if (peer) {
+        return "getpeername";
+    }
+    return "getsockname";
 }
 
 pub fn socket_local_addr(sock: Int) -> Result<SocketAddr, Error> {
@@ -565,7 +554,7 @@ fn connect_with_timeout(sock: Int, addr_ptr: Int, addr_len: Int, timeout_ms: Int
         if (rc == 0) {
             return ok(());
         }
-        return err(Error::new(last_errno_message("connect")));
+        return err(Error::new(last_wsa_error("connect")));
     }
     set_blocking_mode(sock, false)?;
     var rc: Int = 0;
@@ -576,19 +565,22 @@ fn connect_with_timeout(sock: Int, addr_ptr: Int, addr_len: Int, timeout_ms: Int
         set_blocking_quiet(sock, true);
         return ok(());
     }
-    let code = last_errno();
-    if (code != EINPROGRESS && code != EAGAIN && code != EALREADY) {
-        let msg = map_errno("connect", code);
+    var code: Int = 0;
+    unsafe {
+        code = WSAGetLastError();
+    };
+    if (code != WSAEWOULDBLOCK && code != WSAEINPROGRESS) {
+        let msg = map_error("connect", code);
         set_blocking_quiet(sock, true);
         return err(Error::new(msg));
     }
-    let wait = poll_wait(sock, false, timeout_ms);
+    let wait = select_wait(sock, false, timeout_ms);
     if (wait == 0) {
         set_blocking_quiet(sock, true);
         return err(Error::new(common::timeout_message("connect")));
     }
     if (wait < 0) {
-        let msg = map_errno("poll", 0 - wait);
+        let msg = map_error("select", 0 - wait);
         set_blocking_quiet(sock, true);
         return err(Error::new(msg));
     }
@@ -609,13 +601,15 @@ fn connect_with_timeout(sock: Int, addr_ptr: Int, addr_len: Int, timeout_ms: Int
     if (grc == 0) {
         so_err = common::load_u32_le(val, 0);
     } else {
-        so_err = last_errno();
+        unsafe {
+            so_err = WSAGetLastError();
+        };
     }
     free_mem(val);
     free_mem(lenbuf);
     set_blocking_quiet(sock, true);
     if (so_err != 0) {
-        return err(Error::new(map_errno("connect", so_err)));
+        return err(Error::new(map_error("connect", so_err)));
     }
     return ok(());
 }
@@ -631,23 +625,23 @@ fn send_stream_impl(sock: Int, data: [UInt8], timeout_ms: Int) -> Result<Int, Er
     }
     common::bytes_to_buffer(data, buf);
     if (timeout_ms >= 0) {
-        let wait = poll_wait(sock, false, timeout_ms);
+        let wait = select_wait(sock, false, timeout_ms);
         if (wait == 0) {
             free_mem(buf);
             return err(Error::new(common::timeout_message("send")));
         }
         if (wait < 0) {
-            let msg = map_errno("poll", 0 - wait);
+            let msg = map_error("select", 0 - wait);
             free_mem(buf);
             return err(Error::new(msg));
         }
     }
     var sent: Int = 0;
     unsafe {
-        sent = send(sock, buf, len, MSG_NOSIGNAL);
+        sent = send(sock, buf, len, 0);
     };
     if (sent < 0) {
-        let msg = last_errno_message("send");
+        let msg = last_wsa_error("send");
         free_mem(buf);
         return err(Error::new(msg));
     }
@@ -667,23 +661,23 @@ fn send_datagram_impl(sock: Int, data: [UInt8], timeout_ms: Int) -> Result<Int, 
     }
     common::bytes_to_buffer(data, buf);
     if (timeout_ms >= 0) {
-        let wait = poll_wait(sock, false, timeout_ms);
+        let wait = select_wait(sock, false, timeout_ms);
         if (wait == 0) {
             free_mem(buf);
             return err(Error::new(common::timeout_message("send")));
         }
         if (wait < 0) {
-            let msg = map_errno("poll", 0 - wait);
+            let msg = map_error("select", 0 - wait);
             free_mem(buf);
             return err(Error::new(msg));
         }
     }
     var sent: Int = 0;
     unsafe {
-        sent = send(sock, buf, len, MSG_NOSIGNAL);
+        sent = send(sock, buf, len, 0);
     };
     if (sent < 0) {
-        let msg = last_errno_message("send");
+        let msg = last_wsa_error("send");
         free_mem(buf);
         return err(Error::new(msg));
     }
@@ -700,13 +694,13 @@ fn recv_stream_impl(sock: Int, max_len: Int, timeout_ms: Int) -> Result<[UInt8],
         return err(Error::new(out_of_memory_message()));
     }
     if (timeout_ms >= 0) {
-        let wait = poll_wait(sock, true, timeout_ms);
+        let wait = select_wait(sock, true, timeout_ms);
         if (wait == 0) {
             free_mem(buf);
             return err(Error::new(common::timeout_message("recv")));
         }
         if (wait < 0) {
-            let msg = map_errno("poll", 0 - wait);
+            let msg = map_error("select", 0 - wait);
             free_mem(buf);
             return err(Error::new(msg));
         }
@@ -716,20 +710,13 @@ fn recv_stream_impl(sock: Int, max_len: Int, timeout_ms: Int) -> Result<[UInt8],
         got = recv(sock, buf, max_len, 0);
     };
     if (got < 0) {
-        let msg = last_errno_message("recv");
+        let msg = last_wsa_error("recv");
         free_mem(buf);
         return err(Error::new(msg));
     }
     let out = common::buffer_to_bytes(buf, got);
     free_mem(buf);
     return ok(out);
-}
-
-fn if_from_context(want_from: Bool) -> String {
-    if (want_from) {
-        return "recvfrom";
-    }
-    return "recv";
 }
 
 fn recv_datagram_impl(sock: Int, max_len: Int, timeout_ms: Int, want_from: Bool,) -> Result<Datagram, Error> {
@@ -747,7 +734,7 @@ fn recv_datagram_impl(sock: Int, max_len: Int, timeout_ms: Int, want_from: Bool,
     }
     common::store_u32_le(from_len, 0, 128);
     if (timeout_ms >= 0) {
-        let wait = poll_wait(sock, true, timeout_ms);
+        let wait = select_wait(sock, true, timeout_ms);
         if (wait == 0) {
             free_mem(buf);
             free_mem(from_addr);
@@ -755,7 +742,7 @@ fn recv_datagram_impl(sock: Int, max_len: Int, timeout_ms: Int, want_from: Bool,
             return err(Error::new(common::timeout_message("recvfrom")));
         }
         if (wait < 0) {
-            let msg = map_errno("poll", 0 - wait);
+            let msg = map_error("select", 0 - wait);
             free_mem(buf);
             free_mem(from_addr);
             free_mem(from_len);
@@ -773,7 +760,8 @@ fn recv_datagram_impl(sock: Int, max_len: Int, timeout_ms: Int, want_from: Bool,
         };
     }
     if (got < 0) {
-        let msg = last_errno_message(if_from_context(want_from));
+        let ctx = if_from_context(want_from);
+        let msg = last_wsa_error(ctx);
         free_mem(buf);
         free_mem(from_addr);
         free_mem(from_len);
@@ -798,6 +786,13 @@ fn recv_datagram_impl(sock: Int, max_len: Int, timeout_ms: Int, want_from: Bool,
     });
 }
 
+fn if_from_context(want_from: Bool) -> String {
+    if (want_from) {
+        return "recvfrom";
+    }
+    return "recv";
+}
+
 // ---- 运行期平台判定 ----
 
 /// 当前运行平台标签（`windows` / `posix` / `unknown`）。
@@ -807,13 +802,13 @@ pub fn current_platform() -> String {
 
 /// 当前运行平台是否受本后端支持。
 pub fn is_platform_supported() -> Bool {
-    return common::detect_platform() == "posix";
+    return common::detect_platform() == "windows";
 }
 
 fn ensure_platform() -> Result<Unit, Error> {
     let os_name = common::detect_platform();
-    if (os_name != "posix") {
-        return err(Error::new(common::error_message("unsupported platform", format("POSIX backend requires posix, detected {}", os_name))));
+    if (os_name != "windows") {
+        return err(Error::new(common::error_message("unsupported platform", format("Windows backend requires windows, detected {}", os_name))));
     }
     return ok(());
 }
@@ -829,11 +824,11 @@ pub fn resolve(host: String, port: Int) -> Result<[SocketAddr], Error> {
     if (port < 0 || port > 65535) {
         return err(Error::new(invalid_argument_message("port must be in 0..65535")));
     }
-    net_start()?;
+    wsa_start()?;
     let started = lookup_start(host, port, SOCK_STREAM, false, AF_UNSPEC);
     match (started) {
         case err(e) => {
-            net_stop();
+            wsa_stop();
             return err(e);
         }
         case ok(lk) => {
@@ -847,7 +842,7 @@ pub fn resolve(host: String, port: Int) -> Result<[SocketAddr], Error> {
                 p = common::load_ptr(p, 40);
             }
             lk.destroy();
-            net_stop();
+            wsa_stop();
             if (out.len() == 0) {
                 return err(Error::new(common::error_message("host not found", "no addresses for " + host)));
             }
@@ -872,11 +867,11 @@ pub fn tcp_connect_timeout(host: String, port: Int, timeout_ms: Int) -> Result<T
     if (port < 1 || port > 65535) {
         return err(Error::new(invalid_argument_message("port must be in 1..65535")));
     }
-    net_start()?;
+    wsa_start()?;
     let started = lookup_start(host, port, SOCK_STREAM, false, AF_UNSPEC);
     match (started) {
         case err(e) => {
-            net_stop();
+            wsa_stop();
             return err(e);
         }
         case ok(lk) => {
@@ -901,14 +896,14 @@ pub fn tcp_connect_timeout(host: String, port: Int, timeout_ms: Int) -> Result<T
                 while (p != 0 && !found) {
                     let fam = common::load_u32_le(p, 4);
                     if (fam == want) {
-                        let addr_ptr = common::load_ptr(p, 24);
-                        let addr_len = entry_addr_len(p);
+                        let addr_ptr = common::load_ptr(p, 32);
+                        let addr_len = common::load_ptr(p, 16);
                         var sock: Int = 0;
                         unsafe {
                             sock = socket(fam, SOCK_STREAM, PROTO_TCP);
                         };
                         if (sock < 0) {
-                            last_msg = last_errno_message("socket");
+                            last_msg = last_wsa_error("socket");
                         } else {
                             let cr = connect_with_timeout(sock, addr_ptr, addr_len, timeout_ms);
                             match (cr) {
@@ -949,7 +944,7 @@ pub fn tcp_connect_timeout(host: String, port: Int, timeout_ms: Int) -> Result<T
             }
             lk.destroy();
             if (!found) {
-                net_stop();
+                wsa_stop();
                 return err(Error::new(last_msg));
             }
             return ok(TcpStream {
@@ -989,15 +984,18 @@ pub fn tcp_listen_with_backlog(host: String, port: Int, backlog: Int,) -> Result
     } else if (host == "::") {
         passive = true;
     }
-    net_start()?;
+    wsa_start()?;
     let started = lookup_start(node_host, port, SOCK_STREAM, passive, family);
     match (started) {
         case err(e) => {
-            net_stop();
+            wsa_stop();
             return err(e);
         }
         case ok(lk) => {
             var last_msg = common::error_message("host not found", "no addresses for " + host);
+            if (lk.head == 0) {
+                last_msg = common::error_message("host not found", "no addresses for " + host);
+            }
             var done = false;
             var listener_handle = -1;
             var local_addr = SocketAddr {
@@ -1014,14 +1012,14 @@ pub fn tcp_listen_with_backlog(host: String, port: Int, backlog: Int,) -> Result
                 while (p != 0 && !done) {
                     let fam = common::load_u32_le(p, 4);
                     if (fam == want) {
-                        let addr_ptr = common::load_ptr(p, 24);
-                        let addr_len = entry_addr_len(p);
+                        let addr_ptr = common::load_ptr(p, 32);
+                        let addr_len = common::load_ptr(p, 16);
                         var sock: Int = 0;
                         unsafe {
                             sock = socket(fam, SOCK_STREAM, PROTO_TCP);
                         };
                         if (sock < 0) {
-                            last_msg = last_errno_message("socket");
+                            last_msg = last_wsa_error("socket");
                         } else {
                             let opt = alloc_zero(4);
                             if (opt != 0) {
@@ -1036,7 +1034,7 @@ pub fn tcp_listen_with_backlog(host: String, port: Int, backlog: Int,) -> Result
                                 brc = bind(sock, addr_ptr, addr_len);
                             };
                             if (brc != 0) {
-                                last_msg = last_errno_message("bind");
+                                last_msg = last_wsa_error("bind");
                                 close_socket(sock);
                             } else {
                                 var lrc: Int = 0;
@@ -1044,7 +1042,7 @@ pub fn tcp_listen_with_backlog(host: String, port: Int, backlog: Int,) -> Result
                                     lrc = listen(sock, backlog);
                                 };
                                 if (lrc != 0) {
-                                    last_msg = last_errno_message("listen");
+                                    last_msg = last_wsa_error("listen");
                                     close_socket(sock);
                                 } else {
                                     let la = socket_local_addr(sock);
@@ -1069,7 +1067,7 @@ pub fn tcp_listen_with_backlog(host: String, port: Int, backlog: Int,) -> Result
             }
             lk.destroy();
             if (!done) {
-                net_stop();
+                wsa_stop();
                 return err(Error::new(last_msg));
             }
             return ok(TcpListener {
@@ -1102,11 +1100,11 @@ pub fn udp_bind(host: String, port: Int) -> Result<UdpSocket, Error> {
     } else if (host == "::") {
         passive = true;
     }
-    net_start()?;
+    wsa_start()?;
     let started = lookup_start(node_host, port, SOCK_DGRAM, passive, family);
     match (started) {
         case err(e) => {
-            net_stop();
+            wsa_stop();
             return err(e);
         }
         case ok(lk) => {
@@ -1127,21 +1125,21 @@ pub fn udp_bind(host: String, port: Int) -> Result<UdpSocket, Error> {
                 while (p != 0 && !done) {
                     let fam = common::load_u32_le(p, 4);
                     if (fam == want) {
-                        let addr_ptr = common::load_ptr(p, 24);
-                        let addr_len = entry_addr_len(p);
+                        let addr_ptr = common::load_ptr(p, 32);
+                        let addr_len = common::load_ptr(p, 16);
                         var sock: Int = 0;
                         unsafe {
                             sock = socket(fam, SOCK_DGRAM, PROTO_UDP);
                         };
                         if (sock < 0) {
-                            last_msg = last_errno_message("socket");
+                            last_msg = last_wsa_error("socket");
                         } else {
                             var brc: Int = 0;
                             unsafe {
                                 brc = bind(sock, addr_ptr, addr_len);
                             };
                             if (brc != 0) {
-                                last_msg = last_errno_message("bind");
+                                last_msg = last_wsa_error("bind");
                                 close_socket(sock);
                             } else {
                                 let la = socket_local_addr(sock);
@@ -1165,7 +1163,7 @@ pub fn udp_bind(host: String, port: Int) -> Result<UdpSocket, Error> {
             }
             lk.destroy();
             if (!done) {
-                net_stop();
+                wsa_stop();
                 return err(Error::new(last_msg));
             }
             return ok(UdpSocket {
@@ -1185,11 +1183,11 @@ pub fn udp_connect(host: String, port: Int) -> Result<UdpSocket, Error> {
     if (port < 1 || port > 65535) {
         return err(Error::new(invalid_argument_message("port must be in 1..65535")));
     }
-    net_start()?;
+    wsa_start()?;
     let started = lookup_start(host, port, SOCK_DGRAM, false, AF_UNSPEC);
     match (started) {
         case err(e) => {
-            net_stop();
+            wsa_stop();
             return err(e);
         }
         case ok(lk) => {
@@ -1210,21 +1208,21 @@ pub fn udp_connect(host: String, port: Int) -> Result<UdpSocket, Error> {
                 while (p != 0 && !done) {
                     let fam = common::load_u32_le(p, 4);
                     if (fam == want) {
-                        let addr_ptr = common::load_ptr(p, 24);
-                        let addr_len = entry_addr_len(p);
+                        let addr_ptr = common::load_ptr(p, 32);
+                        let addr_len = common::load_ptr(p, 16);
                         var sock: Int = 0;
                         unsafe {
                             sock = socket(fam, SOCK_DGRAM, PROTO_UDP);
                         };
                         if (sock < 0) {
-                            last_msg = last_errno_message("socket");
+                            last_msg = last_wsa_error("socket");
                         } else {
                             var crc: Int = 0;
                             unsafe {
                                 crc = connect(sock, addr_ptr, addr_len);
                             };
                             if (crc != 0) {
-                                last_msg = last_errno_message("connect");
+                                last_msg = last_wsa_error("connect");
                                 close_socket(sock);
                             } else {
                                 let la = socket_local_addr(sock);
@@ -1248,7 +1246,7 @@ pub fn udp_connect(host: String, port: Int) -> Result<UdpSocket, Error> {
             }
             lk.destroy();
             if (!done) {
-                net_stop();
+                wsa_stop();
                 return err(Error::new(last_msg));
             }
             return ok(UdpSocket {
@@ -1291,12 +1289,12 @@ impl TcpListener {
             return err(Error::new(closed_message("listener")));
         }
         if (timeout_ms >= 0) {
-            let wait = poll_wait(self.handle, true, timeout_ms);
+            let wait = select_wait(self.handle, true, timeout_ms);
             if (wait == 0) {
                 return err(Error::new(common::timeout_message("accept")));
             }
             if (wait < 0) {
-                return err(Error::new(map_errno("poll", 0 - wait)));
+                return err(Error::new(map_error("select", 0 - wait)));
             }
         }
         var client: Int = 0;
@@ -1304,12 +1302,12 @@ impl TcpListener {
             client = accept(self.handle, 0, 0);
         };
         if (client < 0) {
-            return err(Error::new(last_errno_message("accept")));
+            return err(Error::new(last_wsa_error("accept")));
         }
         let pa = socket_peer_addr(client);
         match (pa) {
             case ok(paddr) => {
-                let ws = net_start();
+                let ws = wsa_start();
                 match (ws) {
                     case ok(_) => {
                         return ok(TcpStream {
@@ -1336,7 +1334,7 @@ impl TcpListener {
         if (self.handle >= 0) {
             close_socket(self.handle);
             self.handle = -1;
-            net_stop();
+            wsa_stop();
         }
         return;
     }
@@ -1407,13 +1405,13 @@ impl TcpStream {
                 wait_ms = timeout_ms - elapsed;
             }
             if (wait_ms >= 0) {
-                let wait = poll_wait(self.handle, true, wait_ms);
+                let wait = select_wait(self.handle, true, wait_ms);
                 if (wait == 0) {
                     free_mem(buf);
                     return err(Error::new(common::timeout_message("recv")));
                 }
                 if (wait < 0) {
-                    let msg = map_errno("poll", 0 - wait);
+                    let msg = map_error("select", 0 - wait);
                     free_mem(buf);
                     return err(Error::new(msg));
                 }
@@ -1423,7 +1421,7 @@ impl TcpStream {
                 got = recv(self.handle, buf + offset, len - offset, 0);
             };
             if (got < 0) {
-                let msg = last_errno_message("recv");
+                let msg = last_wsa_error("recv");
                 free_mem(buf);
                 return err(Error::new(msg));
             }
@@ -1483,23 +1481,23 @@ impl TcpStream {
                 wait_ms = timeout_ms - elapsed;
             }
             if (wait_ms >= 0) {
-                let wait = poll_wait(self.handle, false, wait_ms);
+                let wait = select_wait(self.handle, false, wait_ms);
                 if (wait == 0) {
                     free_mem(buf);
                     return err(Error::new(common::timeout_message("send")));
                 }
                 if (wait < 0) {
-                    let msg = map_errno("poll", 0 - wait);
+                    let msg = map_error("select", 0 - wait);
                     free_mem(buf);
                     return err(Error::new(msg));
                 }
             }
             var sent: Int = 0;
             unsafe {
-                sent = send(self.handle, buf + offset, total - offset, MSG_NOSIGNAL);
+                sent = send(self.handle, buf + offset, total - offset, 0);
             };
             if (sent < 0) {
-                let msg = last_errno_message("send");
+                let msg = last_wsa_error("send");
                 free_mem(buf);
                 return err(Error::new(msg));
             }
@@ -1554,16 +1552,16 @@ impl TcpStream {
         if (self.handle < 0) {
             return err(Error::new(closed_message("stream")));
         }
-        var how: Int = SHUT_RDWR;
+        var how: Int = SD_BOTH;
         match (mode) {
             case Read => {
-                how = SHUT_RD;
+                how = SD_RECEIVE;
             }
             case Write => {
-                how = SHUT_WR;
+                how = SD_SEND;
             }
             case Both => {
-                how = SHUT_RDWR;
+                how = SD_BOTH;
             }
         }
         var rc: Int = 0;
@@ -1571,7 +1569,7 @@ impl TcpStream {
             rc = shutdown(self.handle, how);
         };
         if (rc != 0) {
-            return err(Error::new(last_errno_message("shutdown")));
+            return err(Error::new(last_wsa_error("shutdown")));
         }
         return ok(());
     }
@@ -1605,7 +1603,7 @@ impl TcpStream {
         if (self.handle >= 0) {
             close_socket(self.handle);
             self.handle = -1;
-            net_stop();
+            wsa_stop();
         }
         return;
     }
@@ -1666,27 +1664,27 @@ impl UdpSocket {
                 }
                 common::bytes_to_buffer(data, buf);
                 if (timeout_ms >= 0) {
-                    let wait = poll_wait(self.handle, false, timeout_ms);
+                    let wait = select_wait(self.handle, false, timeout_ms);
                     if (wait == 0) {
                         free_mem(buf);
                         lk.destroy();
                         return err(Error::new(common::timeout_message("sendto")));
                     }
                     if (wait < 0) {
-                        let msg = map_errno("poll", 0 - wait);
+                        let msg = map_error("select", 0 - wait);
                         free_mem(buf);
                         lk.destroy();
                         return err(Error::new(msg));
                     }
                 }
-                let to_ptr = common::load_ptr(p, 24);
-                let to_len = entry_addr_len(p);
+                let to_ptr = common::load_ptr(p, 32);
+                let to_len = common::load_ptr(p, 16);
                 var sent: Int = 0;
                 unsafe {
-                    sent = sendto(self.handle, buf, len, MSG_NOSIGNAL, to_ptr, to_len);
+                    sent = sendto(self.handle, buf, len, 0, to_ptr, to_len);
                 };
                 if (sent < 0) {
-                    let msg = last_errno_message("sendto");
+                    let msg = last_wsa_error("sendto");
                     free_mem(buf);
                     lk.destroy();
                     return err(Error::new(msg));
@@ -1736,14 +1734,14 @@ impl UdpSocket {
                     lk.destroy();
                     return err(Error::new(common::error_message("host not found", "no addresses for " + host,)));
                 }
-                let addr_ptr = common::load_ptr(p, 24);
-                let addr_len = entry_addr_len(p);
+                let addr_ptr = common::load_ptr(p, 32);
+                let addr_len = common::load_ptr(p, 16);
                 var rc: Int = 0;
                 unsafe {
                     rc = connect(self.handle, addr_ptr, addr_len);
                 };
                 if (rc != 0) {
-                    let msg = last_errno_message("connect");
+                    let msg = last_wsa_error("connect");
                     lk.destroy();
                     return err(Error::new(msg));
                 }
@@ -1816,7 +1814,7 @@ impl UdpSocket {
         if (self.handle >= 0) {
             close_socket(self.handle);
             self.handle = -1;
-            net_stop();
+            wsa_stop();
         }
         return;
     }

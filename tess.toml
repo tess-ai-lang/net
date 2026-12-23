@@ -4,7 +4,7 @@ version = "0.1.0"
 
 [lib]
 kind = "cdylib"
-root = "packages/tess.net.tess"
+root = "src/net/tess.net.tess"
 abi = "c"
 abi-version = 1
 
@@ -95,4 +95,4 @@ udp_close = { symbol = "tess_net_udp_close" }
 plugin-mode = "static"
 
 [plugins.tess_net]
-tlb = "packages/tess.net.tlb"
+tlb = "dist/tess.net.0.1.0.tlb"

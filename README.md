@@ -11,22 +11,18 @@
 ## 目录结构
 
 ```text
-VERSION              历史版本号文件（脚本不再读取；版本号以 packages/tess.net.tess 与 tess.toml 为准）
+VERSION              历史版本号文件（脚本不再读取；版本号以 src/net/tess.net.tess 与 tess.toml 为准）
 tess.toml            仓库根 L2 插件清单（直接维护；[package]/[lib]/[lib.exports]/[build]/[plugins.tess_net]）
-lib/net/
+src/net/
+  tess.net.tess      插件根模块源码（[lib] root 与 .tlb 源码入口，直接维护，含版本/平台字面量；import "win.tess"）
   net.tess           源码统一入口（面向对象 API，供源码导入与测试使用）
   common.tess        共享辅助（平台无关）：字节/字符串转换、原生内存读写、sockaddr 解析、IP 格式化、错误类别判定、平台探测
   win.tess           Windows x86-64 后端（ws2_32.dll + kernel32.dll 堆分配）
   posix.tess         Linux x86-64 后端（libc.so.6，select 由 poll 实现）
 deploy/
   build.ps1          打包脚本：仅组织参数并调用 tessc build 编译 .tlb 专用库
-packages/
-  tess.net.tess       插件根模块源码（[lib] root 与 .tlb 源码入口，直接维护，含版本/平台字面量）
-  common.tess         共享辅助源码（同目录模块）
-  backend.tess        宿主平台后端源码（同目录模块）
-  tess.net.tessabi.json  历史 ABI 契约文件（当前脚本不再刷新）
-  tess.net.tlb        插件专用库（根 tess.toml 引用，由 build.ps1 编译）
-  tess_net.h          历史 C 头文件（当前脚本不再刷新）
+dist/
+  tess.net.0.1.0.tlb 插件专用库（按版本号命名；根 tess.toml [plugins.tess_net] 引用，由 build.ps1 编译；不纳入 Git）
 tests/
   net_win_test.tess       Windows 后端源码 API 测试（tessc test）
   net_posix_test.tess     POSIX 后端源码 API 测试（需在 Linux x86-64 上运行）
@@ -41,23 +37,24 @@ examples/
 Tess 的 `extern "库名"` 是编译期静态绑定（Windows 为 `ws2_32.dll`，Linux 为 `libc.so.6`），且语言没有条件编译，
 同一个编译单元无法同时链接 `win.tess` 与 `posix.tess`（链接器会报符号多库绑定冲突）。因此：
 
-1. **L2 插件包（正式消费方式）**：`packages/` 下直接维护多文件插件源码（`tess.net.tess` 根模块 +
-   `common.tess` 共享辅助 + `backend.tess` 宿主平台后端，`import "common.tess" as common;` / `import "backend.tess" as backend;`），
-   由 `deploy/build.ps1` 调用 `tessc build` 编译为 `.tlb` 专用库。
+1. **L2 插件包（正式消费方式）**：`src/net/` 下直接维护多文件插件源码（`tess.net.tess` 根模块 +
+   `common.tess` 共享辅助 + `win.tess` / `posix.tess` 平台后端，根模块 `import "common.tess" as common;` / `import "win.tess" as backend;`），
+   由 `deploy/build.ps1` 调用 `tessc build` 编译为 `dist/tess.net.<版本号>.tlb` 专用库。
+   POSIX 打包时由脚本在临时暂存目录用 `posix.tess` 替换 `win.tess` 并同步平台字面量为 `posix-x64`，源码不维护重复的 `backend.tess` 副本。
    插件源码内各入口在运行期通过环境变量 `OS`（Windows 为 `Windows_NT`，缺失视为 POSIX）判断操作系统类型，
    平台不匹配时创建类入口返回 `unsupported platform:` 错误。
 2. **宿主导入方式**：宿主项目在根目录 `tess.toml` 声明插件：
 
 ```toml
 [plugins.tess_net]
-tlb = "packages/tess.net.tlb"   # v0.6.7 插件专用库引用（相对清单目录，不得含 ..）
+tlb = "dist/tess.net.0.1.0.tlb"   # v0.6.7 插件专用库引用（相对清单目录，不得含 ..）
 ```
 
 宿主源码写 `import plugin::tess_net;`，按扁平导出 API 调用（所有调用返回 `Result<T, Error>`，用 `?` 取值）。
 `tlb` 路径不得包含 `..`，因此示例宿主清单放在仓库根目录，运行示例请在仓库根目录执行。
 L2 插件默认 `[build] plugin-mode = "static"`，会把 `.tlb` 中的插件源码解包并直接编入宿主可执行文件（无需再写 `source`/`abi`）；
 `[plugins.<别名>]` 已移除 `path` 字段（v0.6.7 出现即报 `E9004`）。
-3. **源码统一入口 `lib/net/net.tess`**（测试/开发时直接引用）：对外暴露与平台后端完全一致的面向对象公开 API
+3. **源码统一入口 `src/net/net.tess`**（测试/开发时直接引用）：对外暴露与平台后端完全一致的面向对象公开 API
    （Struct/枚举/方法），当前源文件以 `win.tess` 为后端。
 
 ```tess
@@ -65,11 +62,11 @@ L2 插件默认 `[build] plugin-mode = "static"`，会把 `.tlb` 中的插件源
 import plugin::tess_net;
 
 // 或直接使用源码入口（仅 Windows 宿主可直接编译 win 后端）
-import "lib/net/net.tess" as net;
+import "src/net/net.tess" as net;
 
 // 底层后端源码（仅测试/开发时直接引用）
-import "lib/net/win.tess" as net;    // Windows x86-64
-import "lib/net/posix.tess" as net;  // Linux x86-64
+import "src/net/win.tess" as net;    // Windows x86-64
+import "src/net/posix.tess" as net;  // Linux x86-64
 ```
 
 - Windows 后端已在本机（Windows 11 x64, tessc 0.6.7.0）完成全量实测（源码 API、L2 插件包、示例端到端）。
@@ -81,31 +78,35 @@ import "lib/net/posix.tess" as net;  // Linux x86-64
 `deploy/build.ps1` 在 Windows 环境（PowerShell 5.1 / PowerShell 7+，其它平台可用 pwsh）执行打包：
 
 ```powershell
-# 编译 packages/tess.net.tlb
+# 编译 dist/tess.net.<版本号>.tlb（当前版本 0.1.0）
 powershell -File deploy/build.ps1
 
-# 可选的包目录参数（相对仓库根或绝对路径）
-powershell -File deploy/build.ps1 -PackageDir packages
+# 可选参数（目录相对仓库根或绝对路径；平台默认按宿主 OS 自动选择 win / posix）
+powershell -File deploy/build.ps1 -SourceDir src/net -OutputDir dist -Platform win
 ```
 
 产物：
 
 | 路径 | 说明 |
 | --- | --- |
-| `packages/tess.net.tlb` | 插件专用库（v0.6.7；含 `tlb.json`、ABI、头文件、`plugin.mb` 与源码），脚本唯一目标产物 |
+| `dist/tess.net.0.1.0.tlb` | 插件专用库（按 `[package].version` 命名；v0.6.7；含 `tlb.json`、ABI、头文件、`plugin.mb` 与源码），脚本唯一目标产物，位于 git 忽略的 `dist/` |
 
 打包脚本处理要点：
 
-- 脚本只做**参数组织与 `tessc` 调用**（约 40 行）：校验 `tessc` 在 PATH、源码存在，清理旧 `tess.net.tlb`，在仓库根目录执行
-  `tessc build --plugin-mode=dynamic -o packages/tess.net.tlb packages/tess.net.tess`，输出 `.tlb` 路径与字节大小；
-- 不再拷贝 `lib/net` 源码、不渲染模板、不生成 `tess.toml`：`packages/tess.net.tess`、`packages/common.tess`、
-  `packages/backend.tess` 与根 `tess.toml`（`[plugins.tess_net]` 仅写 `tlb = "..."`）均直接维护；发布新版本需手工修改
-  `packages/tess.net.tess` 的 `package_version` / `package_platform` 与根 `tess.toml` 的 `[package].version`；
-- 重复执行结果一致（幂等）；**失败即报错**：`tessc` 缺失、源码缺失、构建非零退出或未产出 `.tlb` 均直接报错退出；
-- 已移除 `-Version` 版本注入、版本化产物目录（`deploy/output/`、`-OutputDir`）、ABI/头文件提取、`tessc abi verify`、
-  `tessc check`（`-SkipCheck`）等与编译 `.tlb` 无关的逻辑，要求 tessc 0.6.7+ 且位于 PATH；
+- 脚本只做**参数组织与 `tessc` 调用**：校验 `tessc` 在 PATH、`tess.toml` 与源码存在，从 `tess.toml` 的 `[package].version`
+  读取版本号，自动创建输出目录并清理同名旧 `.tlb`，在仓库根目录执行
+  `tessc build --plugin-mode=dynamic -o dist/tess.net.0.1.0.tlb src/net/tess.net.tess`，输出平台、版本、`.tlb` 路径与字节大小；
+- 不再拷贝 `src/net` 源码、不渲染模板、不生成 `tess.toml`：`src/net/tess.net.tess`、`src/net/common.tess`、
+  `src/net/win.tess`、`src/net/posix.tess` 与根 `tess.toml`（`[plugins.tess_net]` 仅写 `tlb = "..."`）均直接维护；
+  发布新版本需手工同步 `src/net/tess.net.tess` 的 `package_version`、根 `tess.toml` 的 `[package].version`
+  与 `[plugins.tess_net].tlb` 文件名；
+- POSIX 打包（`-Platform posix`，或非 Windows 宿主自动选择）：脚本在临时暂存目录复制 `src/net/*.tess`，以 `posix.tess`
+  替换 `win.tess` 并将暂存副本的 `package_platform` 字面量改为 `posix-x64`，同时生成对应暂存 `tess.toml` 后执行构建，
+  产物移动到输出目录，暂存目录随后清理；
+- 重复执行结果一致（幂等）；**失败即报错**：`tessc` 缺失、清单/源码缺失、构建非零退出或未产出 `.tlb` 均直接报错退出；
+- 已移除版本注入、ABI/头文件提取、`tessc abi verify`、`tessc check` 等与编译 `.tlb` 无关的逻辑，要求 tessc 0.6.7+ 且位于 PATH；
 - **dynamic 模式限制**：tessc 0.6.7 的自研 `tess-link` 在 Windows 链接 cdylib 时仍未传递 `extern "ws2_32.dll"` 导入声明，
-  Windows 宿主上 dynamic 构建暂不可用；默认 `plugin-mode = "static"`（通过 `.tlb` 解包源码编入宿主）。Linux 宿主可用 pwsh 运行脚本，产物为 `posix-x64` 包。
+  Windows 宿主上 dynamic 宿主不可用；默认 `plugin-mode = "static"`（通过 `.tlb` 解包源码编入宿主）。
 
 运行示例前请先执行一次打包脚本以编译 `.tlb`。
 
@@ -288,7 +289,7 @@ tessc run examples/win/udp_echo.tess
 | `udp_set_broadcast` / `udp_set_reuse_addr` / `udp_set_nonblocking(handle: Int, enabled: Bool) -> Result<Unit, Error>` | 设置 `SO_BROADCAST` / `SO_REUSEADDR` / 非阻塞模式 |
 | `udp_close(handle: Int) -> Unit` | 关闭套接字（幂等） |
 
-## 源码 API 参考（`lib/net/net.tess` / 后端直接 import）
+## 源码 API 参考（`src/net/net.tess` / 后端直接 import）
 
 > 以下签名在 `win.tess` 与 `posix.tess` 中完全一致，与上节扁平导出 API 一一对应：`SocketAddr`/`Datagram`/枚举与 Struct 方法仅在源码导入时可用。
 
@@ -375,7 +376,7 @@ match (r) {
    结构布局按 Linux x86-64 glibc（`addrinfo` 的 `ai_addr` 偏移 24、`AF_INET6=10` 等）。仅支持 Linux x86-64 宿主。
 9. **插件包与运行平台**：插件包内含宿主平台对应的后端源码；运行期 `OS` 环境变量与包后端不匹配时，
    创建类入口（`resolve*` / `tcp_connect*` / `tcp_listen*` / `udp_bind` / `udp_connect` 及所有句柄操作）返回
-   `unsupported platform:` 错误。跨平台发布请切换 `packages/` 的 `backend.tess` 后在对应平台上运行 `deploy/build.ps1` 重新编译 `.tlb`。
+   `unsupported platform:` 错误。跨平台发布请使用 `deploy/build.ps1 -Platform posix`（暂存目录以 `posix.tess` 替换 `win.tess` 并同步平台字面量）重新编译 `.tlb`，或在 Linux 宿主执行 `pwsh deploy/build.ps1`。
 10. **Tess v0.6.7 插件限制与现状**：
     - 插件导出不支持 Struct/枚举返回值与 StructRef 参数，故使用 `Int` 句柄/载荷句柄；
     - `Result<[T], Error>` 签名在早期 ABI 解析中存在缺陷（E9002），二进制读数据通过载荷句柄返回；
@@ -386,12 +387,12 @@ match (r) {
 ## 开发与验证
 
 ```bash
-# 编译 .tlb 专用库（packages/tess.net.tlb）
+# 编译 .tlb 专用库（dist/tess.net.0.1.0.tlb）
 powershell -File deploy/build.ps1
 
 # 格式与静态检查（仓库根目录）
-tessc fmt --check lib tests examples packages/tess.net.tess packages/common.tess packages/backend.tess
-tessc check lib tests examples packages/tess.net.tess
+tessc fmt --check src tests examples src/net/tess.net.tess
+tessc check src tests examples src/net/tess.net.tess
 
 # 源码 API 测试
 tessc test tests/net_win_test.tess
@@ -404,8 +405,11 @@ tessc run examples/win/tcp_echo_server.tess -- 9000
 tessc run examples/win/tcp_echo_client.tess -- 127.0.0.1 9000 "hello"
 tessc run examples/win/udp_echo.tess
 
-# Linux x86-64 宿主（需在 Linux 上执行；pwsh deploy/build.ps1 可编译 posix 插件 .tlb）
-tessc check lib/net/posix.tess
+# POSIX 插件打包（Windows 上可验证打包机制；Linux 实测请在 Linux 宿主执行）
+powershell -File deploy/build.ps1 -Platform posix
+
+# Linux x86-64 宿主（需在 Linux 上执行）
+tessc check src/net/posix.tess
 tessc test tests/net_posix_test.tess
 tessc run examples/posix/udp_echo.tess
 ```

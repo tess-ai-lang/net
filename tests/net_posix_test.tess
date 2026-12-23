@@ -1,7 +1,7 @@
 // Tess.Net POSIX 后端测试（tessc test tests/net_posix_test.tess）
 // 单线程回环：利用 listen backlog 使 connect 在 accept 之前即可完成。
 
-import "../lib/net/posix.tess" as net;
+import "../src/net/posix.tess" as net;
 
 fn unwrap_stream(r: Result<net::TcpStream, Error>, ctx: String) -> net::TcpStream {
     match (r) {
