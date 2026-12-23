@@ -1,0 +1,23 @@
+// UDP 收发回环示例（Linux POSIX 后端，单进程运行）
+// 运行：tessc run examples/win/udp_echo.tess
+
+import "../../lib/net/posix.tess" as net;
+
+fn main() -> Result<Unit, Error> {
+    var a = net::udp_bind("127.0.0.1", 0)?;
+    var b = net::udp_bind("127.0.0.1", 0)?;
+    let aport = a.local_addr().port;
+    let bport = b.local_addr().port;
+    print(format("udp a={} b={}", aport, bport));
+    let sent = a.send_to(net::string_to_bytes("hello udp"), "127.0.0.1", bport)?;
+    print(format("sent {} bytes", sent));
+    let dgram = b.recv_from_timeout(1024, 3000)?;
+    print(format("received '{}' from {}", net::bytes_to_string(dgram.data), net::addr_to_string(dgram.from)));
+    let back = b.send_to(dgram.data, dgram.from.ip, dgram.from.port)?;
+    print(format("echoed {} bytes", back));
+    let reply = a.recv_from_timeout(1024, 3000)?;
+    print(format("a received '{}' from {}", net::bytes_to_string(reply.data), net::addr_to_string(reply.from)));
+    a.close();
+    b.close();
+    return ok(());
+}

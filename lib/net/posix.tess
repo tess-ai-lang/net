@@ -1,0 +1,1860 @@
+// Tess.Net — Linux x86-64 后端（libc.so.6）
+//
+// 用法：import "lib/net/posix.tess" as net;
+// 与 win.tess 保持完全一致的公开 API（结构体、方法、自由函数签名）。
+// 注意：本后端按 Linux x86-64 / glibc 结构布局与 ABI 编写，在 Windows 宿主上无法实测，
+// 请在 Linux x86-64 上执行 tests/net_posix_test.tess 验证。
+
+import std::string;
+import "common.tess" as common;
+
+// ---- libc（Linux 默认 extern 库为 libc.so.6） ----
+extern fn malloc(size: Int) -> Int;
+extern fn free(pointer: Int) -> Unit;
+extern fn __errno_location() -> Int;
+extern fn clock_gettime(clock_id: Int, time_spec: Int) -> Int;
+
+extern fn socket(family: Int, kind: Int, protocol: Int) -> Int;
+extern fn connect(sock: Int, address: Int, address_len: Int) -> Int;
+extern fn bind(sock: Int, address: Int, address_len: Int) -> Int;
+extern fn listen(sock: Int, backlog: Int) -> Int;
+extern fn accept(sock: Int, address: Int, address_len: Int) -> Int;
+extern fn send(sock: Int, buffer: Int, length: Int, flags: Int) -> Int;
+extern fn recv(sock: Int, buffer: Int, length: Int, flags: Int) -> Int;
+extern fn sendto(sock: Int, buffer: Int, length: Int, flags: Int, to: Int, to_len: Int,) -> Int;
+extern fn recvfrom(sock: Int, buffer: Int, length: Int, flags: Int, from: Int, from_len: Int,) -> Int;
+extern fn close(sock: Int) -> Int;
+extern fn shutdown(sock: Int, how: Int) -> Int;
+extern fn setsockopt(sock: Int, level: Int, name: Int, value: Int, value_len: Int,) -> Int;
+extern fn getsockopt(sock: Int, level: Int, name: Int, value: Int, value_len: Int,) -> Int;
+extern fn getsockname(sock: Int, name: Int, name_len: Int) -> Int;
+extern fn getpeername(sock: Int, name: Int, name_len: Int) -> Int;
+extern fn ioctl(sock: Int, request: Int, arg: Int) -> Int;
+extern fn poll(fds: Int, nfds: Int, timeout_ms: Int) -> Int;
+extern fn getaddrinfo(node: Int, service: Int, hints: Int, result: Int) -> Int;
+extern fn freeaddrinfo(info: Int) -> Unit;
+
+// ---- 常量（Linux x86-64 / glibc） ----
+pub const DEFAULT_BACKLOG: Int = 128;
+pub const MAX_BUFFER_SIZE: Int = 16777216;
+
+const AF_INET: Int = 2;
+const AF_INET6: Int = 10;
+const AF_UNSPEC: Int = 0;
+const SOCK_STREAM: Int = 1;
+const SOCK_DGRAM: Int = 2;
+const PROTO_TCP: Int = 6;
+const PROTO_UDP: Int = 17;
+const SOL_SOCKET: Int = 1;
+const SO_REUSEADDR: Int = 2;
+const SO_ERROR: Int = 4;
+const SO_BROADCAST: Int = 6;
+const SO_KEEPALIVE: Int = 9;
+const IPPROTO_TCP: Int = 6;
+const TCP_NODELAY: Int = 1;
+const FIONBIO: Int = 0x5421;
+const SHUT_RD: Int = 0;
+const SHUT_WR: Int = 1;
+const SHUT_RDWR: Int = 2;
+const MSG_NOSIGNAL: Int = 0x4000;
+const AI_PASSIVE: Int = 1;
+const POLLIN: Int = 1;
+const POLLOUT: Int = 4;
+const CLOCK_MONOTONIC: Int = 1;
+
+const EPERM: Int = 1;
+const EINTR: Int = 4;
+const EBADF: Int = 9;
+const EAGAIN: Int = 11;
+const ENOMEM: Int = 12;
+const EACCES: Int = 13;
+const EFAULT: Int = 14;
+const EINVAL: Int = 22;
+const EMFILE: Int = 24;
+const EPIPE: Int = 32;
+const ENOTSOCK: Int = 88;
+const EDESTADDRREQ: Int = 89;
+const EMSGSIZE: Int = 90;
+const EPROTOTYPE: Int = 91;
+const ENOPROTOOPT: Int = 92;
+const EPROTONOSUPPORT: Int = 93;
+const EOPNOTSUPP: Int = 95;
+const EAFNOSUPPORT: Int = 97;
+const EADDRINUSE: Int = 98;
+const EADDRNOTAVAIL: Int = 99;
+const ENETDOWN: Int = 100;
+const ENETUNREACH: Int = 101;
+const ENETRESET: Int = 102;
+const ECONNABORTED: Int = 103;
+const ECONNRESET: Int = 104;
+const ENOBUFS: Int = 105;
+const EISCONN: Int = 106;
+const ENOTCONN: Int = 107;
+const ESHUTDOWN: Int = 108;
+const ETIMEDOUT: Int = 110;
+const ECONNREFUSED: Int = 111;
+const EHOSTDOWN: Int = 112;
+const EHOSTUNREACH: Int = 113;
+const EALREADY: Int = 114;
+const EINPROGRESS: Int = 115;
+
+const EAI_BADFLAGS: Int = 0 - 1;
+const EAI_NONAME: Int = 0 - 2;
+const EAI_AGAIN: Int = 0 - 3;
+const EAI_FAIL: Int = 0 - 4;
+const EAI_NODATA: Int = 0 - 5;
+const EAI_FAMILY: Int = 0 - 6;
+const EAI_SOCKTYPE: Int = 0 - 7;
+const EAI_SERVICE: Int = 0 - 8;
+const EAI_ADDRFAMILY: Int = 0 - 9;
+const EAI_MEMORY: Int = 0 - 10;
+const EAI_SYSTEM: Int = 0 - 11;
+
+// ---- 公共类型 ----
+
+/// 网络地址（IP 文本 + 端口）。
+pub struct SocketAddr {
+    pub ip: String,
+    pub port: Int,
+}
+
+/// 一次 UDP 接收的数据报及来源地址。
+pub struct Datagram {
+    pub data: [UInt8],
+    pub from: SocketAddr,
+}
+
+/// TCP 半关闭方向。
+pub enum Shutdown {
+    Read,
+    Write,
+    Both,
+}
+
+/// TCP 监听器（由 tcp_listen 创建；显式 close 释放）。
+pub struct TcpListener {
+    var handle: Int,
+    local: SocketAddr,
+}
+
+/// TCP 连接（由 tcp_connect / accept 创建；显式 close 释放）。
+pub struct TcpStream {
+    var handle: Int,
+    local: SocketAddr,
+    peer: SocketAddr,
+}
+
+/// UDP 套接字（由 udp_bind / udp_connect 创建；显式 close 释放）。
+pub struct UdpSocket {
+    var handle: Int,
+    local: SocketAddr,
+}
+
+/// 将地址格式化为 ip:port（IPv6 自动加方括号）。
+pub fn addr_to_string(addr: SocketAddr) -> String {
+    if (addr.ip.contains(":")) {
+        return format("[{}]:{}", addr.ip, addr.port);
+    }
+    return format("{}:{}", addr.ip, addr.port);
+}
+
+// ---- 内部：内存与基础 ----
+
+fn out_of_memory_message() -> String {
+    return common::error_message("out of memory", "native allocation failed");
+}
+
+fn closed_message(kind: String) -> String {
+    return common::error_message("closed", kind + " is closed");
+}
+
+fn invalid_argument_message(detail: String) -> String {
+    return common::error_message("invalid argument", detail);
+}
+
+fn alloc_zero(size: Int) -> Int {
+    var ptr: Int = 0;
+    unsafe {
+        ptr = malloc(size);
+    };
+    if (ptr != 0) {
+        unsafe {
+            memset(ptr, 0, size);
+        };
+    }
+    return ptr;
+}
+
+fn free_mem(ptr: Int) -> Unit {
+    if (ptr == 0) {
+        return;
+    }
+    unsafe {
+        free(ptr);
+    };
+    return;
+}
+
+fn now_ms() -> Int {
+    let ts = alloc_zero(16);
+    if (ts == 0) {
+        return 0;
+    }
+    var rc: Int = 0;
+    unsafe {
+        rc = clock_gettime(CLOCK_MONOTONIC, ts);
+    };
+    var ms: Int = 0;
+    if (rc == 0) {
+        ms = common::load_ptr(ts, 0) * 1000 + common::load_ptr(ts, 8) / 1000000;
+    }
+    free_mem(ts);
+    return ms;
+}
+
+fn close_socket(sock: Int) -> Unit {
+    if (sock >= 0) {
+        unsafe {
+            close(sock);
+        };
+    }
+    return;
+}
+
+fn net_start() -> Result<Unit, Error> {
+    return ok(());
+}
+
+fn net_stop() -> Unit {
+    return;
+}
+
+// ---- 内部：错误映射 ----
+
+fn kind_of_errno(code: Int) -> String {
+    if (code == ETIMEDOUT) {
+        return "timeout";
+    }
+    if (code == EAGAIN || code == EINPROGRESS || code == EALREADY) {
+        return "would block";
+    }
+    if (code == ECONNREFUSED) {
+        return "connection refused";
+    }
+    if (code == ECONNRESET || code == ECONNABORTED || code == ENETRESET || code == EPIPE) {
+        return "connection reset";
+    }
+    if (code == EADDRINUSE) {
+        return "address already in use";
+    }
+    if (code == ENOTCONN || code == ESHUTDOWN || code == EISCONN || code == EBADF) {
+        return "closed";
+    }
+    if (code == EACCES || code == EPERM) {
+        return "permission denied";
+    }
+    if (code == ENETUNREACH || code == ENETDOWN || code == EHOSTUNREACH || code == EHOSTDOWN) {
+        return "network unreachable";
+    }
+    if (code == EMSGSIZE) {
+        return "message too long";
+    }
+    if (code == ENOMEM || code == ENOBUFS || code == EMFILE) {
+        return "out of memory";
+    }
+    if (code == EINVAL || code == EFAULT || code == EDESTADDRREQ || code == EPROTOTYPE || code == EPROTONOSUPPORT || code == EOPNOTSUPP || code == ENOTSOCK || code == EAFNOSUPPORT || code == ENOPROTOOPT) {
+        return "invalid argument";
+    }
+    if (code == EINTR) {
+        return "interrupted";
+    }
+    return "socket error";
+}
+
+fn map_errno(context: String, code: Int) -> String {
+    return format("{}: {} failed (errno={})", kind_of_errno(code), context, code);
+}
+
+fn map_eai(context: String, code: Int) -> String {
+    if (code == EAI_SYSTEM) {
+        let os_code = last_errno();
+        if (os_code > 0) {
+            return map_errno(context, os_code);
+        }
+        return format("socket error: {} failed (eai={})", context, code);
+    }
+    if (code == EAI_AGAIN) {
+        return format("temporary failure: {} failed (eai={})", context, code);
+    }
+    if (code == EAI_MEMORY) {
+        return format("out of memory: {} failed (eai={})", context, code);
+    }
+    if (code == EAI_BADFLAGS || code == EAI_FAMILY || code == EAI_SOCKTYPE || code == EAI_SERVICE) {
+        return format("invalid argument: {} failed (eai={})", context, code);
+    }
+    if (code == EAI_NONAME || code == EAI_NODATA || code == EAI_FAIL || code == EAI_ADDRFAMILY) {
+        return format("host not found: {} failed (eai={})", context, code);
+    }
+    return format("socket error: {} failed (eai={})", context, code);
+}
+
+fn last_errno() -> Int {
+    var ptr: Int = 0;
+    unsafe {
+        ptr = __errno_location();
+    };
+    if (ptr == 0) {
+        return 0;
+    }
+    return common::load_u32_le(ptr, 0);
+}
+
+fn last_errno_message(context: String) -> String {
+    return map_errno(context, last_errno());
+}
+
+// ---- 内部：poll / 阻塞模式 / 选项 ----
+
+// 返回 1=就绪，0=超时，负数=-errno。
+fn poll_wait(sock: Int, want_read: Bool, timeout_ms: Int) -> Int {
+    let pfd = alloc_zero(8);
+    if (pfd == 0) {
+        return 0 - ENOMEM;
+    }
+    common::store_u32_le(pfd, 0, sock);
+    var events: Int = POLLOUT;
+    if (want_read) {
+        events = POLLIN;
+    }
+    common::store_u16_le(pfd, 4, events);
+    var rc: Int = 0;
+    unsafe {
+        rc = poll(pfd, 1, timeout_ms);
+    };
+    if (rc < 0) {
+        let code = last_errno();
+        free_mem(pfd);
+        if (code > 0) {
+            return 0 - code;
+        }
+        return 0 - 1;
+    }
+    free_mem(pfd);
+    if (rc == 0) {
+        return 0;
+    }
+    return 1;
+}
+
+fn set_blocking_mode(sock: Int, blocking: Bool) -> Result<Unit, Error> {
+    let arg = alloc_zero(4);
+    if (arg == 0) {
+        return err(Error::new(out_of_memory_message()));
+    }
+    var flag = 1;
+    if (blocking) {
+        flag = 0;
+    }
+    common::store_u32_le(arg, 0, flag);
+    var rc: Int = 0;
+    unsafe {
+        rc = ioctl(sock, FIONBIO, arg);
+    };
+    if (rc != 0) {
+        let msg = last_errno_message("ioctl");
+        free_mem(arg);
+        return err(Error::new(msg));
+    }
+    free_mem(arg);
+    return ok(());
+}
+
+fn set_blocking_quiet(sock: Int, blocking: Bool) -> Unit {
+    let r = set_blocking_mode(sock, blocking);
+    match (r) {
+        case ok(_) => {}
+        case err(_) => {}
+    }
+    return;
+}
+
+fn set_bool_option(sock: Int, level: Int, option: Int, enabled: Bool) -> Result<Unit, Error> {
+    let buf = alloc_zero(4);
+    if (buf == 0) {
+        return err(Error::new(out_of_memory_message()));
+    }
+    var value = 0;
+    if (enabled) {
+        value = 1;
+    }
+    common::store_u32_le(buf, 0, value);
+    var rc: Int = 0;
+    unsafe {
+        rc = setsockopt(sock, level, option, buf, 4);
+    };
+    if (rc != 0) {
+        let msg = last_errno_message("setsockopt");
+        free_mem(buf);
+        return err(Error::new(msg));
+    }
+    free_mem(buf);
+    return ok(());
+}
+
+// ---- 内部：地址解析 ----
+
+struct Lookup {
+    hints: Int,
+    node: Int,
+    service: Int,
+    out: Int,
+    head: Int,
+}
+
+impl Lookup {
+    fn destroy(self: &Self) -> Unit {
+        if (self.head != 0) {
+            unsafe {
+                freeaddrinfo(self.head);
+            };
+        }
+        free_mem(self.hints);
+        free_mem(self.node);
+        free_mem(self.service);
+        free_mem(self.out);
+        return;
+    }
+
+    fn find(self: &Self, family: Int) -> Int {
+        var p = self.head;
+        while (p != 0) {
+            let fam = common::load_u32_le(p, 4);
+            if (family == 0 || fam == family) {
+                return p;
+            }
+            p = common::load_ptr(p, 40);
+        }
+        return 0;
+    }
+}
+
+fn lookup_start(host: String, port: Int, sock_type: Int, passive: Bool, family: Int,) -> Result<Lookup, Error> {
+    let hints = alloc_zero(48);
+    let out = alloc_zero(8);
+    let service = alloc_zero(16);
+    var node = 0;
+    if (host.len() > 0) {
+        node = alloc_zero(host.len() + 1);
+    }
+    if (hints == 0 || out == 0 || service == 0 || (host.len() > 0 && node == 0)) {
+        free_mem(hints);
+        free_mem(out);
+        free_mem(service);
+        free_mem(node);
+        return err(Error::new(out_of_memory_message()));
+    }
+    var flags = 0;
+    if (passive) {
+        flags = AI_PASSIVE;
+    }
+    common::store_u32_le(hints, 0, flags);
+    common::store_u32_le(hints, 4, family);
+    common::store_u32_le(hints, 8, sock_type);
+    common::store_u32_le(hints, 12, 0);
+    if (node != 0) {
+        common::write_cstr(node, host);
+    }
+    common::write_cstr(service, format("{}", port));
+    var rc: Int = 0;
+    unsafe {
+        rc = getaddrinfo(node, service, hints, out);
+    };
+    if (rc != 0) {
+        let msg = map_eai("getaddrinfo", rc);
+        free_mem(hints);
+        free_mem(node);
+        free_mem(service);
+        free_mem(out);
+        return err(Error::new(msg));
+    }
+    let head = common::load_ptr(out, 0);
+    return ok(Lookup {
+        hints: hints,
+        node: node,
+        service: service,
+        out: out,
+        head: head,
+    });
+}
+
+// Linux x86-64 glibc addrinfo: ai_addr 偏移 24，ai_addrlen 偏移 16（u32），ai_next 偏移 40。
+fn entry_to_socket_addr(entry: Int) -> SocketAddr {
+    let addr_ptr = common::load_ptr(entry, 24);
+    let ip = common::sockaddr_ip(addr_ptr);
+    let port = common::sockaddr_port(addr_ptr);
+    return SocketAddr {
+        ip: ip,
+        port: port
+    };
+}
+
+fn entry_addr_len(entry: Int) -> Int {
+    return common::load_u32_le(entry, 16);
+}
+
+// ---- 内部：套接字地址 ----
+
+fn if_peer_context(peer: Bool) -> String {
+    if (peer) {
+        return "getpeername";
+    }
+    return "getsockname";
+}
+
+fn socket_addr_of(sock: Int, peer: Bool) -> Result<SocketAddr, Error> {
+    let addr = alloc_zero(128);
+    let lenbuf = alloc_zero(4);
+    if (addr == 0 || lenbuf == 0) {
+        free_mem(addr);
+        free_mem(lenbuf);
+        return err(Error::new(out_of_memory_message()));
+    }
+    common::store_u32_le(lenbuf, 0, 128);
+    var rc: Int = 0;
+    if (peer) {
+        unsafe {
+            rc = getpeername(sock, addr, lenbuf);
+        };
+    } else {
+        unsafe {
+            rc = getsockname(sock, addr, lenbuf);
+        };
+    }
+    if (rc != 0) {
+        let msg = last_errno_message(if_peer_context(peer));
+        free_mem(addr);
+        free_mem(lenbuf);
+        return err(Error::new(msg));
+    }
+    let ip = common::sockaddr_ip(addr);
+    let port = common::sockaddr_port(addr);
+    free_mem(addr);
+    free_mem(lenbuf);
+    return ok(SocketAddr {
+        ip: ip,
+        port: port
+    });
+}
+
+fn socket_local_addr(sock: Int) -> Result<SocketAddr, Error> {
+    return socket_addr_of(sock, false);
+}
+
+fn socket_peer_addr(sock: Int) -> Result<SocketAddr, Error> {
+    return socket_addr_of(sock, true);
+}
+
+// ---- 内部：连接/收发基础 ----
+
+fn connect_with_timeout(sock: Int, addr_ptr: Int, addr_len: Int, timeout_ms: Int,) -> Result<Unit, Error> {
+    if (timeout_ms < 0) {
+        var rc: Int = 0;
+        unsafe {
+            rc = connect(sock, addr_ptr, addr_len);
+        };
+        if (rc == 0) {
+            return ok(());
+        }
+        return err(Error::new(last_errno_message("connect")));
+    }
+    set_blocking_mode(sock, false)?;
+    var rc: Int = 0;
+    unsafe {
+        rc = connect(sock, addr_ptr, addr_len);
+    };
+    if (rc == 0) {
+        set_blocking_quiet(sock, true);
+        return ok(());
+    }
+    let code = last_errno();
+    if (code != EINPROGRESS && code != EAGAIN && code != EALREADY) {
+        let msg = map_errno("connect", code);
+        set_blocking_quiet(sock, true);
+        return err(Error::new(msg));
+    }
+    let wait = poll_wait(sock, false, timeout_ms);
+    if (wait == 0) {
+        set_blocking_quiet(sock, true);
+        return err(Error::new(common::timeout_message("connect")));
+    }
+    if (wait < 0) {
+        let msg = map_errno("poll", 0 - wait);
+        set_blocking_quiet(sock, true);
+        return err(Error::new(msg));
+    }
+    let val = alloc_zero(4);
+    let lenbuf = alloc_zero(4);
+    if (val == 0 || lenbuf == 0) {
+        free_mem(val);
+        free_mem(lenbuf);
+        set_blocking_quiet(sock, true);
+        return err(Error::new(out_of_memory_message()));
+    }
+    common::store_u32_le(lenbuf, 0, 4);
+    var grc: Int = 0;
+    unsafe {
+        grc = getsockopt(sock, SOL_SOCKET, SO_ERROR, val, lenbuf);
+    };
+    var so_err: Int = 0;
+    if (grc == 0) {
+        so_err = common::load_u32_le(val, 0);
+    } else {
+        so_err = last_errno();
+    }
+    free_mem(val);
+    free_mem(lenbuf);
+    set_blocking_quiet(sock, true);
+    if (so_err != 0) {
+        return err(Error::new(map_errno("connect", so_err)));
+    }
+    return ok(());
+}
+
+fn send_stream_impl(sock: Int, data: [UInt8], timeout_ms: Int) -> Result<Int, Error> {
+    let len = data.len();
+    if (len == 0) {
+        return ok(0);
+    }
+    let buf = alloc_zero(len);
+    if (buf == 0) {
+        return err(Error::new(out_of_memory_message()));
+    }
+    common::bytes_to_buffer(data, buf);
+    if (timeout_ms >= 0) {
+        let wait = poll_wait(sock, false, timeout_ms);
+        if (wait == 0) {
+            free_mem(buf);
+            return err(Error::new(common::timeout_message("send")));
+        }
+        if (wait < 0) {
+            let msg = map_errno("poll", 0 - wait);
+            free_mem(buf);
+            return err(Error::new(msg));
+        }
+    }
+    var sent: Int = 0;
+    unsafe {
+        sent = send(sock, buf, len, MSG_NOSIGNAL);
+    };
+    if (sent < 0) {
+        let msg = last_errno_message("send");
+        free_mem(buf);
+        return err(Error::new(msg));
+    }
+    free_mem(buf);
+    return ok(sent);
+}
+
+fn send_datagram_impl(sock: Int, data: [UInt8], timeout_ms: Int) -> Result<Int, Error> {
+    let len = data.len();
+    var size = len;
+    if (size == 0) {
+        size = 1;
+    }
+    let buf = alloc_zero(size);
+    if (buf == 0) {
+        return err(Error::new(out_of_memory_message()));
+    }
+    common::bytes_to_buffer(data, buf);
+    if (timeout_ms >= 0) {
+        let wait = poll_wait(sock, false, timeout_ms);
+        if (wait == 0) {
+            free_mem(buf);
+            return err(Error::new(common::timeout_message("send")));
+        }
+        if (wait < 0) {
+            let msg = map_errno("poll", 0 - wait);
+            free_mem(buf);
+            return err(Error::new(msg));
+        }
+    }
+    var sent: Int = 0;
+    unsafe {
+        sent = send(sock, buf, len, MSG_NOSIGNAL);
+    };
+    if (sent < 0) {
+        let msg = last_errno_message("send");
+        free_mem(buf);
+        return err(Error::new(msg));
+    }
+    free_mem(buf);
+    return ok(sent);
+}
+
+fn recv_stream_impl(sock: Int, max_len: Int, timeout_ms: Int) -> Result<[UInt8], Error> {
+    if (max_len <= 0 || max_len > MAX_BUFFER_SIZE) {
+        return err(Error::new(invalid_argument_message(format("max_len must be in 1..{}", 16777216,))));
+    }
+    let buf = alloc_zero(max_len);
+    if (buf == 0) {
+        return err(Error::new(out_of_memory_message()));
+    }
+    if (timeout_ms >= 0) {
+        let wait = poll_wait(sock, true, timeout_ms);
+        if (wait == 0) {
+            free_mem(buf);
+            return err(Error::new(common::timeout_message("recv")));
+        }
+        if (wait < 0) {
+            let msg = map_errno("poll", 0 - wait);
+            free_mem(buf);
+            return err(Error::new(msg));
+        }
+    }
+    var got: Int = 0;
+    unsafe {
+        got = recv(sock, buf, max_len, 0);
+    };
+    if (got < 0) {
+        let msg = last_errno_message("recv");
+        free_mem(buf);
+        return err(Error::new(msg));
+    }
+    let out = common::buffer_to_bytes(buf, got);
+    free_mem(buf);
+    return ok(out);
+}
+
+fn if_from_context(want_from: Bool) -> String {
+    if (want_from) {
+        return "recvfrom";
+    }
+    return "recv";
+}
+
+fn recv_datagram_impl(sock: Int, max_len: Int, timeout_ms: Int, want_from: Bool,) -> Result<Datagram, Error> {
+    if (max_len <= 0 || max_len > MAX_BUFFER_SIZE) {
+        return err(Error::new(invalid_argument_message(format("max_len must be in 1..{}", 16777216,))));
+    }
+    let buf = alloc_zero(max_len);
+    let from_addr = alloc_zero(128);
+    let from_len = alloc_zero(4);
+    if (buf == 0 || from_addr == 0 || from_len == 0) {
+        free_mem(buf);
+        free_mem(from_addr);
+        free_mem(from_len);
+        return err(Error::new(out_of_memory_message()));
+    }
+    common::store_u32_le(from_len, 0, 128);
+    if (timeout_ms >= 0) {
+        let wait = poll_wait(sock, true, timeout_ms);
+        if (wait == 0) {
+            free_mem(buf);
+            free_mem(from_addr);
+            free_mem(from_len);
+            return err(Error::new(common::timeout_message("recvfrom")));
+        }
+        if (wait < 0) {
+            let msg = map_errno("poll", 0 - wait);
+            free_mem(buf);
+            free_mem(from_addr);
+            free_mem(from_len);
+            return err(Error::new(msg));
+        }
+    }
+    var got: Int = 0;
+    if (want_from) {
+        unsafe {
+            got = recvfrom(sock, buf, max_len, 0, from_addr, from_len);
+        };
+    } else {
+        unsafe {
+            got = recv(sock, buf, max_len, 0);
+        };
+    }
+    if (got < 0) {
+        let msg = last_errno_message(if_from_context(want_from));
+        free_mem(buf);
+        free_mem(from_addr);
+        free_mem(from_len);
+        return err(Error::new(msg));
+    }
+    var ip = "";
+    var port = 0;
+    if (want_from) {
+        ip = common::sockaddr_ip(from_addr);
+        port = common::sockaddr_port(from_addr);
+    }
+    let data = common::buffer_to_bytes(buf, got);
+    free_mem(buf);
+    free_mem(from_addr);
+    free_mem(from_len);
+    return ok(Datagram {
+        data: data,
+        from: SocketAddr {
+            ip: ip,
+            port: port
+        },
+    });
+}
+
+// ---- 公开：域名解析 ----
+
+/// 通过 getaddrinfo 解析主机名/数字地址（IPv4 与 IPv6），返回全部地址。
+pub fn resolve(host: String, port: Int) -> Result<[SocketAddr], Error> {
+    if (host.len() == 0) {
+        return err(Error::new(invalid_argument_message("host must not be empty")));
+    }
+    if (port < 0 || port > 65535) {
+        return err(Error::new(invalid_argument_message("port must be in 0..65535")));
+    }
+    net_start()?;
+    let started = lookup_start(host, port, SOCK_STREAM, false, AF_UNSPEC);
+    match (started) {
+        case err(e) => {
+            net_stop();
+            return err(e);
+        }
+        case ok(lk) => {
+            var out: [SocketAddr] = [];
+            var p = lk.head;
+            while (p != 0) {
+                let fam = common::load_u32_le(p, 4);
+                if (fam == AF_INET || fam == AF_INET6) {
+                    out.push(entry_to_socket_addr(p));
+                }
+                p = common::load_ptr(p, 40);
+            }
+            lk.destroy();
+            net_stop();
+            if (out.len() == 0) {
+                return err(Error::new(common::error_message("host not found", "no addresses for " + host)));
+            }
+            return ok(out);
+        }
+    }
+}
+
+// ---- 公开：TCP 客户端/服务端入口 ----
+
+/// 建立 TCP 连接（阻塞，无超时）。
+pub fn tcp_connect(host: String, port: Int) -> Result<TcpStream, Error> {
+    return tcp_connect_timeout(host, port, -1);
+}
+
+/// 建立 TCP 连接；timeout_ms < 0 表示无限阻塞，0 表示立即超时检查。
+pub fn tcp_connect_timeout(host: String, port: Int, timeout_ms: Int) -> Result<TcpStream, Error> {
+    if (host.len() == 0) {
+        return err(Error::new(invalid_argument_message("host must not be empty")));
+    }
+    if (port < 1 || port > 65535) {
+        return err(Error::new(invalid_argument_message("port must be in 1..65535")));
+    }
+    net_start()?;
+    let started = lookup_start(host, port, SOCK_STREAM, false, AF_UNSPEC);
+    match (started) {
+        case err(e) => {
+            net_stop();
+            return err(e);
+        }
+        case ok(lk) => {
+            var last_msg = common::error_message("host not found", "no addresses for " + host);
+            var found = false;
+            var stream_handle = -1;
+            var local_addr = SocketAddr {
+                ip: "",
+                port: 0
+            };
+            var peer_addr = SocketAddr {
+                ip: "",
+                port: 0
+            };
+            var pass = 0;
+            while (pass < 2 && !found) {
+                var want: Int = AF_INET6;
+                if (pass == 0) {
+                    want = AF_INET;
+                }
+                var p = lk.head;
+                while (p != 0 && !found) {
+                    let fam = common::load_u32_le(p, 4);
+                    if (fam == want) {
+                        let addr_ptr = common::load_ptr(p, 24);
+                        let addr_len = entry_addr_len(p);
+                        var sock: Int = 0;
+                        unsafe {
+                            sock = socket(fam, SOCK_STREAM, PROTO_TCP);
+                        };
+                        if (sock < 0) {
+                            last_msg = last_errno_message("socket");
+                        } else {
+                            let cr = connect_with_timeout(sock, addr_ptr, addr_len, timeout_ms);
+                            match (cr) {
+                                case ok(_) => {
+                                    let la = socket_local_addr(sock);
+                                    match (la) {
+                                        case ok(laddr) => {
+                                            let pa = socket_peer_addr(sock);
+                                            match (pa) {
+                                                case ok(paddr) => {
+                                                    local_addr = laddr;
+                                                    peer_addr = paddr;
+                                                    stream_handle = sock;
+                                                    found = true;
+                                                }
+                                                case err(e) => {
+                                                    last_msg = e.message;
+                                                    close_socket(sock);
+                                                }
+                                            }
+                                        }
+                                        case err(e) => {
+                                            last_msg = e.message;
+                                            close_socket(sock);
+                                        }
+                                    }
+                                }
+                                case err(e) => {
+                                    last_msg = e.message;
+                                    close_socket(sock);
+                                }
+                            }
+                        }
+                    }
+                    p = common::load_ptr(p, 40);
+                }
+                pass += 1;
+            }
+            lk.destroy();
+            if (!found) {
+                net_stop();
+                return err(Error::new(last_msg));
+            }
+            return ok(TcpStream {
+                handle: stream_handle,
+                local: local_addr,
+                peer: peer_addr,
+            });
+        }
+    }
+}
+
+/// 监听 TCP 端口（默认 backlog 128）。host 为空或 "0.0.0.0" 时监听全部 IPv4 地址。
+pub fn tcp_listen(host: String, port: Int) -> Result<TcpListener, Error> {
+    return tcp_listen_with_backlog(host, port, DEFAULT_BACKLOG);
+}
+
+/// 监听 TCP 端口并指定 listen backlog。
+pub fn tcp_listen_with_backlog(host: String, port: Int, backlog: Int,) -> Result<TcpListener, Error> {
+    if (port < 0 || port > 65535) {
+        return err(Error::new(invalid_argument_message("port must be in 0..65535")));
+    }
+    if (backlog < 0) {
+        return err(Error::new(invalid_argument_message("backlog must not be negative")));
+    }
+    var passive = false;
+    var family: Int = AF_UNSPEC;
+    var node_host = host;
+    if (host.len() == 0 || host == "0.0.0.0") {
+        passive = true;
+        family = AF_INET;
+        if (host == "0.0.0.0") {
+            node_host = "0.0.0.0";
+        } else {
+            node_host = "";
+        }
+    } else if (host == "::") {
+        passive = true;
+    }
+    net_start()?;
+    let started = lookup_start(node_host, port, SOCK_STREAM, passive, family);
+    match (started) {
+        case err(e) => {
+            net_stop();
+            return err(e);
+        }
+        case ok(lk) => {
+            var last_msg = common::error_message("host not found", "no addresses for " + host);
+            var done = false;
+            var listener_handle = -1;
+            var local_addr = SocketAddr {
+                ip: "",
+                port: 0
+            };
+            var pass = 0;
+            while (pass < 2 && !done) {
+                var want: Int = AF_INET6;
+                if (pass == 0) {
+                    want = AF_INET;
+                }
+                var p = lk.head;
+                while (p != 0 && !done) {
+                    let fam = common::load_u32_le(p, 4);
+                    if (fam == want) {
+                        let addr_ptr = common::load_ptr(p, 24);
+                        let addr_len = entry_addr_len(p);
+                        var sock: Int = 0;
+                        unsafe {
+                            sock = socket(fam, SOCK_STREAM, PROTO_TCP);
+                        };
+                        if (sock < 0) {
+                            last_msg = last_errno_message("socket");
+                        } else {
+                            let opt = alloc_zero(4);
+                            if (opt != 0) {
+                                common::store_u32_le(opt, 0, 1);
+                                unsafe {
+                                    setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, opt, 4);
+                                };
+                                free_mem(opt);
+                            }
+                            var brc: Int = 0;
+                            unsafe {
+                                brc = bind(sock, addr_ptr, addr_len);
+                            };
+                            if (brc != 0) {
+                                last_msg = last_errno_message("bind");
+                                close_socket(sock);
+                            } else {
+                                var lrc: Int = 0;
+                                unsafe {
+                                    lrc = listen(sock, backlog);
+                                };
+                                if (lrc != 0) {
+                                    last_msg = last_errno_message("listen");
+                                    close_socket(sock);
+                                } else {
+                                    let la = socket_local_addr(sock);
+                                    match (la) {
+                                        case ok(laddr) => {
+                                            local_addr = laddr;
+                                            listener_handle = sock;
+                                            done = true;
+                                        }
+                                        case err(e) => {
+                                            last_msg = e.message;
+                                            close_socket(sock);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    p = common::load_ptr(p, 40);
+                }
+                pass += 1;
+            }
+            lk.destroy();
+            if (!done) {
+                net_stop();
+                return err(Error::new(last_msg));
+            }
+            return ok(TcpListener {
+                handle: listener_handle,
+                local: local_addr,
+            });
+        }
+    }
+}
+
+// ---- 公开：UDP 入口 ----
+
+/// 绑定 UDP 端口。host 为空或 "0.0.0.0" 时绑定全部 IPv4 接口；端口 0 表示随机分配。
+pub fn udp_bind(host: String, port: Int) -> Result<UdpSocket, Error> {
+    if (port < 0 || port > 65535) {
+        return err(Error::new(invalid_argument_message("port must be in 0..65535")));
+    }
+    var passive = false;
+    var family: Int = AF_UNSPEC;
+    var node_host = host;
+    if (host.len() == 0 || host == "0.0.0.0") {
+        passive = true;
+        family = AF_INET;
+        if (host == "0.0.0.0") {
+            node_host = "0.0.0.0";
+        } else {
+            node_host = "";
+        }
+    } else if (host == "::") {
+        passive = true;
+    }
+    net_start()?;
+    let started = lookup_start(node_host, port, SOCK_DGRAM, passive, family);
+    match (started) {
+        case err(e) => {
+            net_stop();
+            return err(e);
+        }
+        case ok(lk) => {
+            var last_msg = common::error_message("host not found", "no addresses for " + host);
+            var done = false;
+            var sock_handle = -1;
+            var local_addr = SocketAddr {
+                ip: "",
+                port: 0
+            };
+            var pass = 0;
+            while (pass < 2 && !done) {
+                var want: Int = AF_INET6;
+                if (pass == 0) {
+                    want = AF_INET;
+                }
+                var p = lk.head;
+                while (p != 0 && !done) {
+                    let fam = common::load_u32_le(p, 4);
+                    if (fam == want) {
+                        let addr_ptr = common::load_ptr(p, 24);
+                        let addr_len = entry_addr_len(p);
+                        var sock: Int = 0;
+                        unsafe {
+                            sock = socket(fam, SOCK_DGRAM, PROTO_UDP);
+                        };
+                        if (sock < 0) {
+                            last_msg = last_errno_message("socket");
+                        } else {
+                            var brc: Int = 0;
+                            unsafe {
+                                brc = bind(sock, addr_ptr, addr_len);
+                            };
+                            if (brc != 0) {
+                                last_msg = last_errno_message("bind");
+                                close_socket(sock);
+                            } else {
+                                let la = socket_local_addr(sock);
+                                match (la) {
+                                    case ok(laddr) => {
+                                        local_addr = laddr;
+                                        sock_handle = sock;
+                                        done = true;
+                                    }
+                                    case err(e) => {
+                                        last_msg = e.message;
+                                        close_socket(sock);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    p = common::load_ptr(p, 40);
+                }
+                pass += 1;
+            }
+            lk.destroy();
+            if (!done) {
+                net_stop();
+                return err(Error::new(last_msg));
+            }
+            return ok(UdpSocket {
+                handle: sock_handle,
+                local: local_addr,
+            });
+        }
+    }
+}
+
+/// 创建已连接远端地址的 UDP 套接字（可调用 send/recv）。
+pub fn udp_connect(host: String, port: Int) -> Result<UdpSocket, Error> {
+    if (host.len() == 0) {
+        return err(Error::new(invalid_argument_message("host must not be empty")));
+    }
+    if (port < 1 || port > 65535) {
+        return err(Error::new(invalid_argument_message("port must be in 1..65535")));
+    }
+    net_start()?;
+    let started = lookup_start(host, port, SOCK_DGRAM, false, AF_UNSPEC);
+    match (started) {
+        case err(e) => {
+            net_stop();
+            return err(e);
+        }
+        case ok(lk) => {
+            var last_msg = common::error_message("host not found", "no addresses for " + host);
+            var done = false;
+            var sock_handle = -1;
+            var local_addr = SocketAddr {
+                ip: "",
+                port: 0
+            };
+            var pass = 0;
+            while (pass < 2 && !done) {
+                var want: Int = AF_INET6;
+                if (pass == 0) {
+                    want = AF_INET;
+                }
+                var p = lk.head;
+                while (p != 0 && !done) {
+                    let fam = common::load_u32_le(p, 4);
+                    if (fam == want) {
+                        let addr_ptr = common::load_ptr(p, 24);
+                        let addr_len = entry_addr_len(p);
+                        var sock: Int = 0;
+                        unsafe {
+                            sock = socket(fam, SOCK_DGRAM, PROTO_UDP);
+                        };
+                        if (sock < 0) {
+                            last_msg = last_errno_message("socket");
+                        } else {
+                            var crc: Int = 0;
+                            unsafe {
+                                crc = connect(sock, addr_ptr, addr_len);
+                            };
+                            if (crc != 0) {
+                                last_msg = last_errno_message("connect");
+                                close_socket(sock);
+                            } else {
+                                let la = socket_local_addr(sock);
+                                match (la) {
+                                    case ok(laddr) => {
+                                        local_addr = laddr;
+                                        sock_handle = sock;
+                                        done = true;
+                                    }
+                                    case err(e) => {
+                                        last_msg = e.message;
+                                        close_socket(sock);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    p = common::load_ptr(p, 40);
+                }
+                pass += 1;
+            }
+            lk.destroy();
+            if (!done) {
+                net_stop();
+                return err(Error::new(last_msg));
+            }
+            return ok(UdpSocket {
+                handle: sock_handle,
+                local: local_addr,
+            });
+        }
+    }
+}
+
+// ---- 方法：TcpListener ----
+
+impl TcpListener {
+    /// 监听地址（实际绑定地址，端口 0 时为系统分配端口）。
+    pub fn local_addr(self: &Self) -> SocketAddr {
+        return self.local;
+    }
+
+    /// 是否已关闭。
+    pub fn is_closed(self: &Self) -> Bool {
+        return self.handle < 0;
+    }
+
+    /// 设置非阻塞模式（影响 accept）。
+    pub fn set_nonblocking(self: &Self, enabled: Bool) -> Result<Unit, Error> {
+        if (self.handle < 0) {
+            return err(Error::new(closed_message("listener")));
+        }
+        return set_blocking_mode(self.handle, !enabled);
+    }
+
+    /// 阻塞等待并接受一个连接。
+    pub fn accept(self: &Self) -> Result<TcpStream, Error> {
+        return self.accept_timeout(-1);
+    }
+
+    /// 带超时接受连接；timeout_ms < 0 表示无限阻塞。
+    pub fn accept_timeout(self: &Self, timeout_ms: Int) -> Result<TcpStream, Error> {
+        if (self.handle < 0) {
+            return err(Error::new(closed_message("listener")));
+        }
+        if (timeout_ms >= 0) {
+            let wait = poll_wait(self.handle, true, timeout_ms);
+            if (wait == 0) {
+                return err(Error::new(common::timeout_message("accept")));
+            }
+            if (wait < 0) {
+                return err(Error::new(map_errno("poll", 0 - wait)));
+            }
+        }
+        var client: Int = 0;
+        unsafe {
+            client = accept(self.handle, 0, 0);
+        };
+        if (client < 0) {
+            return err(Error::new(last_errno_message("accept")));
+        }
+        let pa = socket_peer_addr(client);
+        match (pa) {
+            case ok(paddr) => {
+                let ws = net_start();
+                match (ws) {
+                    case ok(_) => {
+                        return ok(TcpStream {
+                            handle: client,
+                            local: self.local,
+                            peer: paddr,
+                        });
+                    }
+                    case err(e) => {
+                        close_socket(client);
+                        return err(e);
+                    }
+                }
+            }
+            case err(e) => {
+                close_socket(client);
+                return err(e);
+            }
+        }
+    }
+
+    /// 关闭监听器（幂等）。
+    pub fn close(self: &var Self) -> Unit {
+        if (self.handle >= 0) {
+            close_socket(self.handle);
+            self.handle = -1;
+            net_stop();
+        }
+        return;
+    }
+}
+
+// ---- 方法：TcpStream ----
+
+impl TcpStream {
+    /// 本地地址。
+    pub fn local_addr(self: &Self) -> SocketAddr {
+        return self.local;
+    }
+
+    /// 对端地址。
+    pub fn peer_addr(self: &Self) -> SocketAddr {
+        return self.peer;
+    }
+
+    /// 是否已关闭。
+    pub fn is_closed(self: &Self) -> Bool {
+        return self.handle < 0;
+    }
+
+    /// 阻塞读取最多 max_len 字节；返回空数组表示对端有序关闭连接。
+    pub fn read(self: &Self, max_len: Int) -> Result<[UInt8], Error> {
+        return self.read_timeout(max_len, -1);
+    }
+
+    /// 带超时读取最多 max_len 字节；超时返回 timeout 类别错误。
+    pub fn read_timeout(self: &Self, max_len: Int, timeout_ms: Int) -> Result<[UInt8], Error> {
+        if (self.handle < 0) {
+            return err(Error::new(closed_message("stream")));
+        }
+        return recv_stream_impl(self.handle, max_len, timeout_ms);
+    }
+
+    /// 阻塞读取恰好 len 字节；对端提前关闭返回 closed 错误。
+    pub fn read_exact(self: &Self, len: Int) -> Result<[UInt8], Error> {
+        return self.read_exact_timeout(len, -1);
+    }
+
+    /// 带整体超时读取恰好 len 字节；超时按剩余时间计算。
+    pub fn read_exact_timeout(self: &Self, len: Int, timeout_ms: Int) -> Result<[UInt8], Error> {
+        if (self.handle < 0) {
+            return err(Error::new(closed_message("stream")));
+        }
+        if (len < 0 || len > MAX_BUFFER_SIZE) {
+            return err(Error::new(invalid_argument_message(format("len must be in 0..{}", 16777216,))));
+        }
+        if (len == 0) {
+            var empty: [UInt8] = [];
+            return ok(empty);
+        }
+        let buf = alloc_zero(len);
+        if (buf == 0) {
+            return err(Error::new(out_of_memory_message()));
+        }
+        let start = now_ms();
+        var offset = 0;
+        while (offset < len) {
+            var wait_ms = -1;
+            if (timeout_ms >= 0) {
+                let elapsed = now_ms() - start;
+                if (elapsed >= timeout_ms) {
+                    free_mem(buf);
+                    return err(Error::new(common::timeout_message("recv")));
+                }
+                wait_ms = timeout_ms - elapsed;
+            }
+            if (wait_ms >= 0) {
+                let wait = poll_wait(self.handle, true, wait_ms);
+                if (wait == 0) {
+                    free_mem(buf);
+                    return err(Error::new(common::timeout_message("recv")));
+                }
+                if (wait < 0) {
+                    let msg = map_errno("poll", 0 - wait);
+                    free_mem(buf);
+                    return err(Error::new(msg));
+                }
+            }
+            var got: Int = 0;
+            unsafe {
+                got = recv(self.handle, buf + offset, len - offset, 0);
+            };
+            if (got < 0) {
+                let msg = last_errno_message("recv");
+                free_mem(buf);
+                return err(Error::new(msg));
+            }
+            if (got == 0) {
+                free_mem(buf);
+                return err(Error::new(common::error_message("closed", format("connection closed after {} of {} bytes", offset, len),)));
+            }
+            offset += got;
+        }
+        let out = common::buffer_to_bytes(buf, len);
+        free_mem(buf);
+        return ok(out);
+    }
+
+    /// 阻塞发送，返回实际发送的字节数（可能小于 data.len()）。
+    pub fn write(self: &Self, data: [UInt8]) -> Result<Int, Error> {
+        return self.write_timeout(data, -1);
+    }
+
+    /// 带超时发送一次（等待可写后调用 send），返回实际发送的字节数。
+    pub fn write_timeout(self: &Self, data: [UInt8], timeout_ms: Int) -> Result<Int, Error> {
+        if (self.handle < 0) {
+            return err(Error::new(closed_message("stream")));
+        }
+        return send_stream_impl(self.handle, data, timeout_ms);
+    }
+
+    /// 阻塞发送全部字节。
+    pub fn write_all(self: &Self, data: [UInt8]) -> Result<Unit, Error> {
+        return self.write_all_timeout(data, -1);
+    }
+
+    /// 带整体超时发送全部字节。
+    pub fn write_all_timeout(self: &Self, data: [UInt8], timeout_ms: Int) -> Result<Unit, Error> {
+        if (self.handle < 0) {
+            return err(Error::new(closed_message("stream")));
+        }
+        let total = data.len();
+        if (total == 0) {
+            return ok(());
+        }
+        let buf = alloc_zero(total);
+        if (buf == 0) {
+            return err(Error::new(out_of_memory_message()));
+        }
+        common::bytes_to_buffer(data, buf);
+        let start = now_ms();
+        var offset = 0;
+        while (offset < total) {
+            var wait_ms = -1;
+            if (timeout_ms >= 0) {
+                let elapsed = now_ms() - start;
+                if (elapsed >= timeout_ms) {
+                    free_mem(buf);
+                    return err(Error::new(common::timeout_message("send")));
+                }
+                wait_ms = timeout_ms - elapsed;
+            }
+            if (wait_ms >= 0) {
+                let wait = poll_wait(self.handle, false, wait_ms);
+                if (wait == 0) {
+                    free_mem(buf);
+                    return err(Error::new(common::timeout_message("send")));
+                }
+                if (wait < 0) {
+                    let msg = map_errno("poll", 0 - wait);
+                    free_mem(buf);
+                    return err(Error::new(msg));
+                }
+            }
+            var sent: Int = 0;
+            unsafe {
+                sent = send(self.handle, buf + offset, total - offset, MSG_NOSIGNAL);
+            };
+            if (sent < 0) {
+                let msg = last_errno_message("send");
+                free_mem(buf);
+                return err(Error::new(msg));
+            }
+            if (sent == 0) {
+                free_mem(buf);
+                return err(Error::new(common::error_message("closed", format("connection closed after {} of {} bytes", offset, total),)));
+            }
+            offset += sent;
+        }
+        free_mem(buf);
+        return ok(());
+    }
+
+    /// 将字符串按 UTF-8 字节发送一次。
+    pub fn write_text(self: &Self, text: String) -> Result<Int, Error> {
+        return self.write(common::string_to_bytes(text));
+    }
+
+    /// 将字符串按 UTF-8 字节全部发送。
+    pub fn write_all_text(self: &Self, text: String) -> Result<Unit, Error> {
+        return self.write_all(common::string_to_bytes(text));
+    }
+
+    /// 阻塞读取并解码为字符串（UTF-8，非法字节替换为 U+FFFD）。
+    pub fn read_text(self: &Self, max_len: Int) -> Result<String, Error> {
+        let r = self.read(max_len);
+        match (r) {
+            case ok(bytes) => {
+                return ok(common::bytes_to_string(bytes));
+            }
+            case err(e) => {
+                return err(e);
+            }
+        }
+    }
+
+    /// 带超时读取并解码为字符串。
+    pub fn read_text_timeout(self: &Self, max_len: Int, timeout_ms: Int) -> Result<String, Error> {
+        let r = self.read_timeout(max_len, timeout_ms);
+        match (r) {
+            case ok(bytes) => {
+                return ok(common::bytes_to_string(bytes));
+            }
+            case err(e) => {
+                return err(e);
+            }
+        }
+    }
+
+    /// 半关闭连接（Read / Write / Both）。
+    pub fn shutdown(self: &Self, mode: Shutdown) -> Result<Unit, Error> {
+        if (self.handle < 0) {
+            return err(Error::new(closed_message("stream")));
+        }
+        var how: Int = SHUT_RDWR;
+        match (mode) {
+            case Read => {
+                how = SHUT_RD;
+            }
+            case Write => {
+                how = SHUT_WR;
+            }
+            case Both => {
+                how = SHUT_RDWR;
+            }
+        }
+        var rc: Int = 0;
+        unsafe {
+            rc = shutdown(self.handle, how);
+        };
+        if (rc != 0) {
+            return err(Error::new(last_errno_message("shutdown")));
+        }
+        return ok(());
+    }
+
+    /// 设置 TCP_NODELAY。
+    pub fn set_nodelay(self: &Self, enabled: Bool) -> Result<Unit, Error> {
+        if (self.handle < 0) {
+            return err(Error::new(closed_message("stream")));
+        }
+        return set_bool_option(self.handle, IPPROTO_TCP, TCP_NODELAY, enabled);
+    }
+
+    /// 设置 SO_KEEPALIVE。
+    pub fn set_keepalive(self: &Self, enabled: Bool) -> Result<Unit, Error> {
+        if (self.handle < 0) {
+            return err(Error::new(closed_message("stream")));
+        }
+        return set_bool_option(self.handle, SOL_SOCKET, SO_KEEPALIVE, enabled);
+    }
+
+    /// 设置非阻塞模式。
+    pub fn set_nonblocking(self: &Self, enabled: Bool) -> Result<Unit, Error> {
+        if (self.handle < 0) {
+            return err(Error::new(closed_message("stream")));
+        }
+        return set_blocking_mode(self.handle, !enabled);
+    }
+
+    /// 关闭连接（幂等）。
+    pub fn close(self: &var Self) -> Unit {
+        if (self.handle >= 0) {
+            close_socket(self.handle);
+            self.handle = -1;
+            net_stop();
+        }
+        return;
+    }
+}
+
+// ---- 方法：UdpSocket ----
+
+impl UdpSocket {
+    /// 本地绑定地址。
+    pub fn local_addr(self: &Self) -> SocketAddr {
+        return self.local;
+    }
+
+    /// 是否已关闭。
+    pub fn is_closed(self: &Self) -> Bool {
+        return self.handle < 0;
+    }
+
+    /// 阻塞发送数据报到 host:port（每次调用重新解析目标地址）。
+    pub fn send_to(self: &Self, data: [UInt8], host: String, port: Int) -> Result<Int, Error> {
+        return self.send_to_timeout(data, host, port, -1);
+    }
+
+    /// 带超时发送数据报到 host:port。
+    pub fn send_to_timeout(self: &Self, data: [UInt8], host: String, port: Int, timeout_ms: Int,) -> Result<Int, Error> {
+        if (self.handle < 0) {
+            return err(Error::new(closed_message("udp socket")));
+        }
+        if (host.len() == 0) {
+            return err(Error::new(invalid_argument_message("host must not be empty")));
+        }
+        if (port < 1 || port > 65535) {
+            return err(Error::new(invalid_argument_message("port must be in 1..65535")));
+        }
+        let len = data.len();
+        var size = len;
+        if (size == 0) {
+            size = 1;
+        }
+        let started = lookup_start(host, port, SOCK_DGRAM, false, AF_UNSPEC);
+        match (started) {
+            case err(e) => {
+                return err(e);
+            }
+            case ok(lk) => {
+                var p = lk.find(AF_INET);
+                if (p == 0) {
+                    p = lk.find(AF_INET6);
+                }
+                if (p == 0) {
+                    lk.destroy();
+                    return err(Error::new(common::error_message("host not found", "no addresses for " + host,)));
+                }
+                let buf = alloc_zero(size);
+                if (buf == 0) {
+                    lk.destroy();
+                    return err(Error::new(out_of_memory_message()));
+                }
+                common::bytes_to_buffer(data, buf);
+                if (timeout_ms >= 0) {
+                    let wait = poll_wait(self.handle, false, timeout_ms);
+                    if (wait == 0) {
+                        free_mem(buf);
+                        lk.destroy();
+                        return err(Error::new(common::timeout_message("sendto")));
+                    }
+                    if (wait < 0) {
+                        let msg = map_errno("poll", 0 - wait);
+                        free_mem(buf);
+                        lk.destroy();
+                        return err(Error::new(msg));
+                    }
+                }
+                let to_ptr = common::load_ptr(p, 24);
+                let to_len = entry_addr_len(p);
+                var sent: Int = 0;
+                unsafe {
+                    sent = sendto(self.handle, buf, len, MSG_NOSIGNAL, to_ptr, to_len);
+                };
+                if (sent < 0) {
+                    let msg = last_errno_message("sendto");
+                    free_mem(buf);
+                    lk.destroy();
+                    return err(Error::new(msg));
+                }
+                free_mem(buf);
+                lk.destroy();
+                return ok(sent);
+            }
+        }
+    }
+
+    /// 阻塞接收数据报并返回来源地址。
+    pub fn recv_from(self: &Self, max_len: Int) -> Result<Datagram, Error> {
+        return self.recv_from_timeout(max_len, -1);
+    }
+
+    /// 带超时接收数据报并返回来源地址。
+    pub fn recv_from_timeout(self: &Self, max_len: Int, timeout_ms: Int) -> Result<Datagram, Error> {
+        if (self.handle < 0) {
+            return err(Error::new(closed_message("udp socket")));
+        }
+        return recv_datagram_impl(self.handle, max_len, timeout_ms, true);
+    }
+
+    /// 将套接字连接到固定远端（之后可用 send / recv）。
+    pub fn connect(self: &Self, host: String, port: Int) -> Result<Unit, Error> {
+        if (self.handle < 0) {
+            return err(Error::new(closed_message("udp socket")));
+        }
+        if (host.len() == 0) {
+            return err(Error::new(invalid_argument_message("host must not be empty")));
+        }
+        if (port < 1 || port > 65535) {
+            return err(Error::new(invalid_argument_message("port must be in 1..65535")));
+        }
+        let started = lookup_start(host, port, SOCK_DGRAM, false, AF_UNSPEC);
+        match (started) {
+            case err(e) => {
+                return err(e);
+            }
+            case ok(lk) => {
+                var p = lk.find(AF_INET);
+                if (p == 0) {
+                    p = lk.find(AF_INET6);
+                }
+                if (p == 0) {
+                    lk.destroy();
+                    return err(Error::new(common::error_message("host not found", "no addresses for " + host,)));
+                }
+                let addr_ptr = common::load_ptr(p, 24);
+                let addr_len = entry_addr_len(p);
+                var rc: Int = 0;
+                unsafe {
+                    rc = connect(self.handle, addr_ptr, addr_len);
+                };
+                if (rc != 0) {
+                    let msg = last_errno_message("connect");
+                    lk.destroy();
+                    return err(Error::new(msg));
+                }
+                lk.destroy();
+                return ok(());
+            }
+        }
+    }
+
+    /// 阻塞发送数据报（要求套接字已 connect）。
+    pub fn send(self: &Self, data: [UInt8]) -> Result<Int, Error> {
+        return self.send_timeout(data, -1);
+    }
+
+    /// 带超时发送数据报（要求套接字已 connect）。
+    pub fn send_timeout(self: &Self, data: [UInt8], timeout_ms: Int) -> Result<Int, Error> {
+        if (self.handle < 0) {
+            return err(Error::new(closed_message("udp socket")));
+        }
+        return send_datagram_impl(self.handle, data, timeout_ms);
+    }
+
+    /// 阻塞接收数据报（要求套接字已 connect）。
+    pub fn recv(self: &Self, max_len: Int) -> Result<[UInt8], Error> {
+        return self.recv_timeout(max_len, -1);
+    }
+
+    /// 带超时接收数据报（要求套接字已 connect）。
+    pub fn recv_timeout(self: &Self, max_len: Int, timeout_ms: Int) -> Result<[UInt8], Error> {
+        if (self.handle < 0) {
+            return err(Error::new(closed_message("udp socket")));
+        }
+        let r = recv_datagram_impl(self.handle, max_len, timeout_ms, false);
+        match (r) {
+            case ok(dgram) => {
+                return ok(dgram.data);
+            }
+            case err(e) => {
+                return err(e);
+            }
+        }
+    }
+
+    /// 设置 SO_BROADCAST（允许发送广播）。
+    pub fn set_broadcast(self: &Self, enabled: Bool) -> Result<Unit, Error> {
+        if (self.handle < 0) {
+            return err(Error::new(closed_message("udp socket")));
+        }
+        return set_bool_option(self.handle, SOL_SOCKET, SO_BROADCAST, enabled);
+    }
+
+    /// 设置 SO_REUSEADDR（需在 bind 前设置；本库 bind 入口未默认开启）。
+    pub fn set_reuse_addr(self: &Self, enabled: Bool) -> Result<Unit, Error> {
+        if (self.handle < 0) {
+            return err(Error::new(closed_message("udp socket")));
+        }
+        return set_bool_option(self.handle, SOL_SOCKET, SO_REUSEADDR, enabled);
+    }
+
+    /// 设置非阻塞模式。
+    pub fn set_nonblocking(self: &Self, enabled: Bool) -> Result<Unit, Error> {
+        if (self.handle < 0) {
+            return err(Error::new(closed_message("udp socket")));
+        }
+        return set_blocking_mode(self.handle, !enabled);
+    }
+
+    /// 关闭套接字（幂等）。
+    pub fn close(self: &var Self) -> Unit {
+        if (self.handle >= 0) {
+            close_socket(self.handle);
+            self.handle = -1;
+            net_stop();
+        }
+        return;
+    }
+}
+
+// ---- 公开：共享辅助透传 ----
+
+/// 字符串按 UTF-8 字节转字节数组。
+pub fn string_to_bytes(text: String) -> [UInt8] {
+    return common::string_to_bytes(text);
+}
+
+/// 字节数组按 UTF-8 解码为字符串（非法序列替换为 U+FFFD）。
+pub fn bytes_to_string(bytes: [UInt8]) -> String {
+    return common::bytes_to_string(bytes);
+}
+
+/// 错误消息是否属于指定类别。
+pub fn is_error_kind(message: String, kind: String) -> Bool {
+    return common::is_error_kind(message, kind);
+}
+
+/// 是否为超时错误。
+pub fn is_timeout(message: String) -> Bool {
+    return common::is_timeout(message);
+}
+
+/// 是否为连接被拒绝。
+pub fn is_connection_refused(message: String) -> Bool {
+    return common::is_connection_refused(message);
+}
+
+/// 是否为连接重置。
+pub fn is_connection_reset(message: String) -> Bool {
+    return common::is_connection_reset(message);
+}
+
+/// 是否为地址占用。
+pub fn is_address_in_use(message: String) -> Bool {
+    return common::is_address_in_use(message);
+}
+
+/// 是否为主机解析失败。
+pub fn is_host_not_found(message: String) -> Bool {
+    return common::is_host_not_found(message);
+}
+
+/// 是否为权限不足。
+pub fn is_permission_denied(message: String) -> Bool {
+    return common::is_permission_denied(message);
+}
+
+/// 是否为已关闭。
+pub fn is_closed(message: String) -> Bool {
+    return common::is_closed(message);
+}
+
+/// 是否为非阻塞暂不可用。
+pub fn is_would_block(message: String) -> Bool {
+    return common::is_would_block(message);
+}
+
+/// 是否为参数非法。
+pub fn is_invalid_argument(message: String) -> Bool {
+    return common::is_invalid_argument(message);
+}

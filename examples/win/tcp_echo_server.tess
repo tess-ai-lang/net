@@ -1,0 +1,84 @@
+// TCP 回显服务端示例（Windows 后端）
+// 运行：tessc run examples/win/tcp_echo_server.tess -- 9000
+
+import std::cli;
+import "../../lib/net/win.tess" as net;
+
+fn handle_client(stream_in: net::TcpStream) -> Result<Unit, Error> {
+    var stream = stream_in;
+    print(format("accepted {}", net::addr_to_string(stream.peer_addr())));
+    var open = true;
+    while (open) {
+        let r = stream.read_timeout(4096, 30000);
+        match (r) {
+            case ok(data) => {
+                if (data.len() == 0) {
+                    open = false;
+                } else {
+                    let wr = stream.write_all(data);
+                    match (wr) {
+                        case ok(_) => {
+                        }
+                        case err(e) => {
+                            eprintln(format("write error: {}", e.message));
+                            open = false;
+                        }
+                    }
+                }
+            }
+            case err(e) => {
+                eprintln(format("read error: {}", e.message));
+                open = false;
+            }
+        }
+    }
+    stream.close();
+    print("client closed");
+    return ok(());
+}
+
+fn main() -> Result<Unit, Error> {
+    let args = cli::args();
+    var port = 9000;
+    if (args.len() >= 2) {
+        match (args[1].parse_int()) {
+            case some(v) => {
+                if (v < 0 || v > 65535) {
+                    return err(Error::new("port out of range"));
+                }
+                port = v;
+            }
+            case none => {
+                return err(Error::new("invalid port"));
+            }
+        }
+    }
+    var listener = net::tcp_listen("127.0.0.1", port)?;
+    print(format("listening on {}", net::addr_to_string(listener.local_addr())));
+    var running = true;
+    while (running) {
+        let ar = listener.accept_timeout(60000);
+        match (ar) {
+            case ok(client) => {
+                let hr = handle_client(client);
+                match (hr) {
+                    case ok(_) => {
+                    }
+                    case err(e) => {
+                        eprintln(format("client error: {}", e.message));
+                    }
+                }
+            }
+            case err(e) => {
+                if (net::is_timeout(e.message)) {
+                    print("accept timeout, still listening");
+                } else {
+                    eprintln(format("accept error: {}", e.message));
+                    running = false;
+                }
+            }
+        }
+    }
+    listener.close();
+    return ok(());
+}

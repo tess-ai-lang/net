@@ -1,0 +1,53 @@
+// TCP 回显客户端示例（Windows 后端）
+// 运行：tessc run examples/win/tcp_echo_client.tess -- 127.0.0.1 9000 "hello"
+
+import std::cli;
+import "../../lib/net/win.tess" as net;
+
+fn main() -> Result<Unit, Error> {
+    let args = cli::args();
+    if (args.len() < 3) {
+        eprintln("usage: tcp_echo_client <host> <port> [message]");
+        return err(Error::new("missing arguments"));
+    }
+    let host = args[1];
+    var port = 0;
+    match (args[2].parse_int()) {
+        case some(v) => {
+            port = v;
+        }
+        case none => {
+            return err(Error::new("invalid port"));
+        }
+    }
+    var message = "hello from tess.net";
+    if (args.len() >= 4) {
+        message = args[3];
+    }
+    var stream = net::tcp_connect_timeout(host, port, 5000)?;
+    print(format("connected to {}", net::addr_to_string(stream.peer_addr())));
+    stream.write_all_text(message)?;
+    stream.shutdown(net::Shutdown::Write)?;
+    var received: [UInt8] = [];
+    var reading = true;
+    while (reading) {
+        let r = stream.read_timeout(4096, 5000);
+        match (r) {
+            case ok(data) => {
+                if (data.len() == 0) {
+                    reading = false;
+                } else {
+                    for (b in data) {
+                        received.push(b);
+                    }
+                }
+            }
+            case err(e) => {
+                return err(e);
+            }
+        }
+    }
+    print(format("echo: {}", net::bytes_to_string(received)));
+    stream.close();
+    return ok(());
+}

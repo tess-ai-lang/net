@@ -1,0 +1,434 @@
+// Tess.Net POSIX 后端测试（tessc test tests/net_posix_test.tess）
+// 单线程回环：利用 listen backlog 使 connect 在 accept 之前即可完成。
+
+import "../lib/net/posix.tess" as net;
+
+fn unwrap_stream(r: Result<net::TcpStream, Error>, ctx: String) -> net::TcpStream {
+    match (r) {
+        case ok(v) => {
+            return v;
+        }
+        case err(e) => {
+            panic(format("{}: {}", ctx, e.message));
+        }
+    }
+}
+
+fn unwrap_listener(r: Result<net::TcpListener, Error>, ctx: String) -> net::TcpListener {
+    match (r) {
+        case ok(v) => {
+            return v;
+        }
+        case err(e) => {
+            panic(format("{}: {}", ctx, e.message));
+        }
+    }
+}
+
+fn unwrap_udp(r: Result<net::UdpSocket, Error>, ctx: String) -> net::UdpSocket {
+    match (r) {
+        case ok(v) => {
+            return v;
+        }
+        case err(e) => {
+            panic(format("{}: {}", ctx, e.message));
+        }
+    }
+}
+
+test "resolve localhost and numeric ipv4" {
+    let r1 = net::resolve("localhost", 8080);
+    match (r1) {
+        case ok(addrs) => {
+            assert(addrs.len() > 0, "localhost resolves to at least one address");
+            assert(addrs[0].port == 8080, "port preserved");
+        }
+        case err(e) => {
+            panic(format("resolve localhost failed: {}", e.message));
+        }
+    }
+    let r2 = net::resolve("127.0.0.1", 80);
+    match (r2) {
+        case ok(addrs) => {
+            assert(addrs.len() >= 1, "numeric resolve returns address");
+            assert(addrs[0].ip == "127.0.0.1", "ipv4 text");
+            assert(addrs[0].port == 80, "port 80");
+            assert(net::addr_to_string(addrs[0]) == "127.0.0.1:80", "addr format");
+        }
+        case err(e) => {
+            panic(format("resolve 127.0.0.1 failed: {}", e.message));
+        }
+    }
+}
+
+test "resolve invalid arguments" {
+    let r1 = net::resolve("", 80);
+    match (r1) {
+        case ok(_) => {
+            panic("empty host must fail");
+        }
+        case err(e) => {
+            assert(net::is_invalid_argument(e.message), "empty host invalid argument");
+        }
+    }
+    let r2 = net::resolve("127.0.0.1", 70000);
+    match (r2) {
+        case ok(_) => {
+            panic("port out of range must fail");
+        }
+        case err(e) => {
+            assert(net::is_invalid_argument(e.message), "port out of range invalid argument");
+        }
+    }
+    let r3 = net::tcp_connect("127.0.0.1", 0);
+    match (r3) {
+        case ok(_) => {
+            panic("port 0 connect must fail");
+        }
+        case err(e) => {
+            assert(net::is_invalid_argument(e.message), "port 0 invalid argument");
+        }
+    }
+}
+
+test "tcp connect accept echo half-close" {
+    var listener = unwrap_listener(net::tcp_listen("127.0.0.1", 0), "listen");
+    let port = listener.local_addr().port;
+    assert(port > 0, "bound ephemeral port");
+    assert(!listener.is_closed(), "listener open");
+
+    var client = unwrap_stream(net::tcp_connect_timeout("127.0.0.1", port, 2000), "connect");
+    var server = unwrap_stream(listener.accept_timeout(2000), "accept");
+
+    assert(client.peer_addr().port == port, "client peer port");
+    assert(client.local_addr().ip == "127.0.0.1", "client local ip");
+    assert(server.peer_addr().port == client.local_addr().port, "server peer matches client local");
+
+    let sent = client.write_all_text("hello,tess");
+    match (sent) {
+        case ok(_) => {}
+        case err(e) => {
+            panic(format("write_all_text failed: {}", e.message));
+        }
+    }
+    let got = server.read_exact_timeout(10, 2000);
+    match (got) {
+        case ok(bytes) => {
+            assert(net::bytes_to_string(bytes) == "hello,tess", "echo payload");
+        }
+        case err(e) => {
+            panic(format("read_exact failed: {}", e.message));
+        }
+    }
+
+    // 半关闭：客户端关闭写方向，服务端读到有序关闭（空数组）
+    let sd = client.shutdown(net::Shutdown::Write);
+    match (sd) {
+        case ok(_) => {}
+        case err(e) => {
+            panic(format("shutdown write failed: {}", e.message));
+        }
+    }
+    let eof = server.read_timeout(16, 2000);
+    match (eof) {
+        case ok(bytes) => {
+            assert(bytes.len() == 0, "read after peer half-close returns empty");
+        }
+        case err(e) => {
+            panic(format("read after half-close failed: {}", e.message));
+        }
+    }
+
+    // 服务端仍可向半关闭的客户端写数据
+    let back = server.write_all_text("pong");
+    match (back) {
+        case ok(_) => {}
+        case err(e) => {
+            panic(format("server write failed: {}", e.message));
+        }
+    }
+    let pong = client.read_exact_timeout(4, 2000);
+    match (pong) {
+        case ok(bytes) => {
+            assert(net::bytes_to_string(bytes) == "pong", "client receives pong");
+        }
+        case err(e) => {
+            panic(format("client read pong failed: {}", e.message));
+        }
+    }
+
+    client.close();
+    server.close();
+    listener.close();
+    assert(client.is_closed(), "client closed");
+    assert(server.is_closed(), "server closed");
+    assert(listener.is_closed(), "listener closed");
+    // 幂等关闭
+    client.close();
+    listener.close();
+}
+
+test "tcp read timeout and accept timeout" {
+    var listener = unwrap_listener(net::tcp_listen("127.0.0.1", 0), "listen");
+    let port = listener.local_addr().port;
+    var client = unwrap_stream(net::tcp_connect_timeout("127.0.0.1", port, 2000), "connect");
+    var server = unwrap_stream(listener.accept_timeout(2000), "accept");
+
+    let r = client.read_timeout(16, 120);
+    match (r) {
+        case ok(_) => {
+            panic("read should time out");
+        }
+        case err(e) => {
+            assert(net::is_timeout(e.message), "read timeout category");
+        }
+    }
+    let r2 = client.read_exact_timeout(4, 100);
+    match (r2) {
+        case ok(_) => {
+            panic("read_exact should time out");
+        }
+        case err(e) => {
+            assert(net::is_timeout(e.message), "read_exact timeout category");
+        }
+    }
+    let r3 = server.write_all_timeout(net::string_to_bytes("x"), 0);
+    match (r3) {
+        case ok(_) => {
+            panic("write timeout 0 should time out");
+        }
+        case err(e) => {
+            assert(net::is_timeout(e.message), "write timeout category");
+        }
+    }
+    client.close();
+    server.close();
+    listener.close();
+
+    var listener2 = unwrap_listener(net::tcp_listen("127.0.0.1", 0), "listen2");
+    let acc = listener2.accept_timeout(80);
+    match (acc) {
+        case ok(_) => {
+            panic("accept should time out with no pending connection");
+        }
+        case err(e) => {
+            assert(net::is_timeout(e.message), "accept timeout category");
+        }
+    }
+    listener2.close();
+}
+
+test "tcp connection refused and options" {
+    // 取一个刚释放的端口，连接应被拒绝
+    var probe = unwrap_listener(net::tcp_listen("127.0.0.1", 0), "listen");
+    let closed_port = probe.local_addr().port;
+    probe.close();
+
+    let r = net::tcp_connect_timeout("127.0.0.1", closed_port, 1500);
+    match (r) {
+        case ok(_) => {
+            panic("connect to closed port should fail");
+        }
+        case err(e) => {
+            assert(net::is_connection_refused(e.message) || net::is_timeout(e.message), format("connection refused or timeout: {}", e.message),);
+        }
+    }
+
+    var listener = unwrap_listener(net::tcp_listen("127.0.0.1", 0), "listen");
+    let port = listener.local_addr().port;
+    var client = unwrap_stream(net::tcp_connect_timeout("127.0.0.1", port, 2000), "connect");
+    var server = unwrap_stream(listener.accept_timeout(2000), "accept");
+    let n1 = client.set_nodelay(true);
+    match (n1) {
+        case ok(_) => {}
+        case err(e) => {
+            panic(format("set_nodelay failed: {}", e.message));
+        }
+    }
+    let n2 = client.set_keepalive(true);
+    match (n2) {
+        case ok(_) => {}
+        case err(e) => {
+            panic(format("set_keepalive failed: {}", e.message));
+        }
+    }
+    let n3 = client.set_nonblocking(true);
+    match (n3) {
+        case ok(_) => {}
+        case err(e) => {
+            panic(format("set_nonblocking failed: {}", e.message));
+        }
+    }
+    // 非阻塞下无数据读取应返回 would block 或 timeout(0)
+    let nb = client.read_timeout(8, 0);
+    match (nb) {
+        case ok(_) => {
+            panic("nonblocking read should fail");
+        }
+        case err(e) => {
+            assert(net::is_would_block(e.message) || net::is_timeout(e.message), format("nonblocking read would block: {}", e.message),);
+        }
+    }
+    client.close();
+    server.close();
+    listener.close();
+}
+
+test "udp bind send_to recv_from and timeout" {
+    var a = unwrap_udp(net::udp_bind("127.0.0.1", 0), "udp_bind a");
+    var b = unwrap_udp(net::udp_bind("127.0.0.1", 0), "udp_bind b");
+    let port_a = a.local_addr().port;
+    let port_b = b.local_addr().port;
+    assert(port_a > 0, "udp port a");
+    assert(port_b > 0, "udp port b");
+    assert(port_a != port_b, "distinct ephemeral ports");
+
+    let payload = net::string_to_bytes("udp-hello");
+    let sr = a.send_to(payload, "127.0.0.1", port_b);
+    match (sr) {
+        case ok(n) => {
+            assert(n == 9, "send_to sent all bytes");
+        }
+        case err(e) => {
+            panic(format("send_to failed: {}", e.message));
+        }
+    }
+    let rr = b.recv_from_timeout(1024, 2000);
+    match (rr) {
+        case ok(dgram) => {
+            assert(net::bytes_to_string(dgram.data) == "udp-hello", "udp payload");
+            assert(dgram.from.ip == "127.0.0.1", "udp source ip");
+            assert(dgram.from.port == port_a, "udp source port");
+            // 回复
+            let reply = net::string_to_bytes("udp-reply");
+            let sr2 = b.send_to(reply, dgram.from.ip, dgram.from.port);
+            match (sr2) {
+                case ok(n2) => {
+                    assert(n2 == 9, "reply sent all bytes");
+                }
+                case err(e) => {
+                    panic(format("reply send_to failed: {}", e.message));
+                }
+            }
+        }
+        case err(e) => {
+            panic(format("recv_from failed: {}", e.message));
+        }
+    }
+    let rr2 = a.recv_from_timeout(1024, 2000);
+    match (rr2) {
+        case ok(dgram2) => {
+            assert(net::bytes_to_string(dgram2.data) == "udp-reply", "udp reply payload");
+            assert(dgram2.from.port == port_b, "reply source port");
+        }
+        case err(e) => {
+            panic(format("recv reply failed: {}", e.message));
+        }
+    }
+    // 无数据超时
+    let tr = a.recv_from_timeout(64, 80);
+    match (tr) {
+        case ok(_) => {
+            panic("udp recv should time out");
+        }
+        case err(e) => {
+            assert(net::is_timeout(e.message), "udp recv timeout category");
+        }
+    }
+    let br = b.set_broadcast(true);
+    match (br) {
+        case ok(_) => {}
+        case err(e) => {
+            panic(format("set_broadcast failed: {}", e.message));
+        }
+    }
+    a.close();
+    b.close();
+}
+
+test "udp connected socket send recv" {
+    var server = unwrap_udp(net::udp_bind("127.0.0.1", 0), "udp_bind server");
+    let sport = server.local_addr().port;
+    var client = unwrap_udp(net::udp_connect("127.0.0.1", sport), "udp_connect");
+    assert(client.local_addr().port > 0, "connected udp auto-bound");
+    let sr = client.send(net::string_to_bytes("ping"));
+    match (sr) {
+        case ok(n) => {
+            assert(n == 4, "udp send bytes");
+        }
+        case err(e) => {
+            panic(format("udp connected send failed: {}", e.message));
+        }
+    }
+    let rr = server.recv_from_timeout(64, 2000);
+    match (rr) {
+        case ok(dgram) => {
+            assert(net::bytes_to_string(dgram.data) == "ping", "connected udp payload");
+            let back = server.send_to(net::string_to_bytes("pong"), dgram.from.ip, dgram.from.port);
+            match (back) {
+                case ok(_) => {}
+                case err(e) => {
+                    panic(format("udp reply failed: {}", e.message));
+                }
+            }
+        }
+        case err(e) => {
+            panic(format("udp recv_from failed: {}", e.message));
+        }
+    }
+    let cr = client.recv_timeout(64, 2000);
+    match (cr) {
+        case ok(bytes) => {
+            assert(net::bytes_to_string(bytes) == "pong", "connected udp recv");
+        }
+        case err(e) => {
+            panic(format("connected udp recv failed: {}", e.message));
+        }
+    }
+    client.close();
+    server.close();
+}
+
+test "timeout read and write succeed when ready" {
+    var listener = unwrap_listener(net::tcp_listen("127.0.0.1", 0), "listen");
+    let port = listener.local_addr().port;
+    var client = unwrap_stream(net::tcp_connect_timeout("localhost", port, 2000), "connect localhost");
+    var server = unwrap_stream(listener.accept_timeout(2000), "accept");
+    let wr = server.write_timeout(net::string_to_bytes("ready"), 2000);
+    match (wr) {
+        case ok(n) => {
+            assert(n == 5, "write_timeout sent all bytes");
+        }
+        case err(e) => {
+            panic(format("write_timeout failed: {}", e.message));
+        }
+    }
+    let rr = client.read_timeout(16, 2000);
+    match (rr) {
+        case ok(bytes) => {
+            assert(net::bytes_to_string(bytes) == "ready", "read_timeout got payload");
+        }
+        case err(e) => {
+            panic(format("read_timeout failed: {}", e.message));
+        }
+    }
+    client.close();
+    server.close();
+    listener.close();
+}
+
+test "bytes and string conversion" {
+    let raw = net::string_to_bytes("Tess 网络 ok");
+    let text = net::bytes_to_string(raw);
+    assert(text == "Tess 网络 ok", "utf8 round trip");
+    let bytes = net::string_to_bytes("abc");
+    assert(bytes.len() == 3, "byte length");
+    match (bytes.get(0)) {
+        case some(v) => {
+            assert((v as Int) == 97, "first byte a");
+        }
+        case none => {
+            panic("missing byte");
+        }
+    }
+}
