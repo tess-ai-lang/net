@@ -13,9 +13,11 @@
 ```text
 examples/
   tess.toml           独立项目清单（[package]/[build]/[plugins.tess_net]）
+  build.ps1           构建脚本：校验清单引用的 .tlb 后编译为独立可执行文件
   src/main.tess       单入口示例宿主（子命令：tcp-server / tcp-client / udp-echo）
   README.md           本说明
   tess.net.0.1.0.tlb  插件专用库（按宿主平台构建；不纳入 Git，需先生成）
+  dist/               构建产物目录（不纳入 Git）
 ```
 
 ## 准备 `.tlb`
@@ -32,6 +34,29 @@ pwsh -File deploy/build.ps1 -Platform posix -OutputDir examples
 ```
 
 > 也可以直接把仓库根目录 `dist/tess.net.0.1.0.tlb` 复制到 `examples/`（需与宿主平台一致）。
+
+## 构建可执行文件
+
+`build.ps1` 读取本目录 `tess.toml`（`[package].name` 作为产物名、`[plugins.tess_net].tlb` 作为插件库），
+校验 `.tlb` 与 `src/main.tess` 存在后以 static 插件模式调用 `tessc build` 产出独立可执行文件：
+
+```powershell
+# 默认输出到 examples/dist/tess_net_examples.exe（非 Windows 宿主无 .exe 后缀）
+powershell -File examples/build.ps1
+
+# 自定义输出目录（相对 examples/ 或绝对路径）
+powershell -File examples/build.ps1 -OutputDir dist
+```
+
+失败即报错：`tessc` 缺失、清单/源码/`.tlb` 缺失、构建非零退出或未产出可执行文件均直接退出。
+运行中的可执行文件会占用文件，重新构建前需先停止旧进程。
+可执行文件用法与 `tessc run` 一致：
+
+```powershell
+.\dist\tess_net_examples.exe tcp-server 9000
+.\dist\tess_net_examples.exe tcp-client 127.0.0.1 9000 "hello"
+.\dist\tess_net_examples.exe udp-echo
+```
 
 ## 运行示例
 
