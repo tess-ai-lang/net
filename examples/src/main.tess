@@ -1,0 +1,200 @@
+// Tess.Net 网络库示例项目（独立 L2 插件宿主，单入口 + 子命令）
+// 运行（在 examples 目录下）：
+//   tessc run src/main.tess -- tcp-server [port]
+//   tessc run src/main.tess -- tcp-client <host> <port> [message]
+//   tessc run src/main.tess -- udp-echo
+
+import std::cli;
+import plugin::tess_net;
+
+fn print_usage() -> Unit {
+    eprintln("usage: tess_net_examples <command> [args]");
+    eprintln("  tcp-server [port]                    TCP echo server (default port 9000)");
+    eprintln("  tcp-client <host> <port> [message]  TCP echo client (default message hello from tess.net)");
+    eprintln("  udp-echo                             UDP loopback echo (single process)");
+    return;
+}
+
+fn handle_client(client: Int) -> Result<Unit, Error> {
+    let peer = tess_net::stream_peer_addr(client)?;
+    print(format("accepted {}\n", peer));
+    var open = true;
+    while (open) {
+        let r = tess_net::stream_read_timeout(client, 4096, 30000);
+        match (r) {
+            case ok(payload) => {
+                let data = tess_net::payload_bytes(payload)?;
+                tess_net::payload_release(payload)?;
+                if (data.len() == 0) {
+                    open = false;
+                } else {
+                    print(format("received: {}\n", tess_net::bytes_to_string(&data)?));
+                    let wr = tess_net::stream_write_all(client, &data);
+                    match (wr) {
+                        case ok(_) => {}
+                        case err(e) => {
+                            eprintln(format("write error: {}", e.message));
+                            open = false;
+                        }
+                    }
+                }
+            }
+            case err(e) => {
+                eprintln(format("read error: {}", e.message));
+                open = false;
+            }
+        }
+    }
+    tess_net::stream_close(client)?;
+    print("client closed\n");
+    return ok(());
+}
+
+fn run_tcp_server() -> Result<Unit, Error> {
+    let args = cli::args();
+    var port = 9000;
+    if (args.len() >= 3) {
+        match (args[2].parse_int()) {
+            case some(v) => {
+                if (v < 0 || v > 65535) {
+                    return err(Error::new("port out of range"));
+                }
+                port = v;
+            }
+            case none => {
+                return err(Error::new("invalid port"));
+            }
+        }
+    }
+    let host = "127.0.0.1";
+    let listener = tess_net::tcp_listen(&host, port)?;
+    let local = tess_net::listener_local_addr(listener)?;
+    print(format("listening on {}\n", local));
+    var running = true;
+    while (running) {
+        let ar = tess_net::listener_accept_timeout(listener, 60000);
+        match (ar) {
+            case ok(client) => {
+                let hr = handle_client(client);
+                match (hr) {
+                    case ok(_) => {}
+                    case err(e) => {
+                        eprintln(format("client error: {}", e.message));
+                    }
+                }
+            }
+            case err(e) => {
+                let msg = e.message;
+                if (tess_net::is_timeout(&msg)?) {
+                    print("accept timeout, still listening\n");
+                } else {
+                    eprintln(format("accept error: {}", msg));
+                    running = false;
+                }
+            }
+        }
+    }
+    tess_net::listener_close(listener)?;
+    return ok(());
+}
+
+fn run_tcp_client() -> Result<Unit, Error> {
+    let args = cli::args();
+    if (args.len() < 4) {
+        eprintln("usage: tcp-client <host> <port> [message]");
+        return err(Error::new("missing arguments"));
+    }
+    let host = args[2];
+    var port = 0;
+    match (args[3].parse_int()) {
+        case some(v) => {
+            port = v;
+        }
+        case none => {
+            return err(Error::new("invalid port"));
+        }
+    }
+    var message = "hello from tess.net";
+    if (args.len() >= 5) {
+        message = args[4];
+    }
+    let stream = tess_net::tcp_connect_timeout(&host, port, 5000)?;
+    let peer = tess_net::stream_peer_addr(stream)?;
+    print(format("connected to {}\n", peer));
+    tess_net::stream_write_all_text(stream, &message)?;
+    tess_net::stream_shutdown(stream, 1)?;
+    var received: [UInt8] = [];
+    var reading = true;
+    while (reading) {
+        let r = tess_net::stream_read_timeout(stream, 4096, 5000);
+        match (r) {
+            case ok(payload) => {
+                let data = tess_net::payload_bytes(payload)?;
+                tess_net::payload_release(payload)?;
+                if (data.len() == 0) {
+                    reading = false;
+                } else {
+                    for (b in data) {
+                        received.push(b);
+                    }
+                }
+            }
+            case err(e) => {
+                return err(e);
+            }
+        }
+    }
+    print(format("echo: {}\n", tess_net::bytes_to_string(&received)?));
+    tess_net::stream_close(stream)?;
+    return ok(());
+}
+
+fn run_udp_echo() -> Result<Unit, Error> {
+    let host = "127.0.0.1";
+    let a = tess_net::udp_bind(&host, 0)?;
+    let b = tess_net::udp_bind(&host, 0)?;
+    let aport = tess_net::udp_local_port(a)?;
+    let bport = tess_net::udp_local_port(b)?;
+    print(format("udp a={} b={}\n", aport, bport));
+    let text = "hello udp";
+    let payload = tess_net::string_to_bytes(&text)?;
+    let sent = tess_net::udp_send_to(a, &payload, &host, bport)?;
+    print(format("sent {} bytes\n", sent));
+    let dgram = tess_net::udp_recv_from_timeout(b, 1024, 3000)?;
+    let data = tess_net::payload_bytes(dgram)?;
+    tess_net::payload_release(dgram)?;
+    let from_ip = tess_net::udp_last_from_ip(b)?;
+    let from_port = tess_net::udp_last_from_port(b)?;
+    let from_addr = tess_net::udp_last_from_addr(b)?;
+    print(format("received '{}' from {}\n", tess_net::bytes_to_string(&data)?, from_addr));
+    let back = tess_net::udp_send_to(b, &data, &from_ip, from_port)?;
+    print(format("echoed {} bytes\n", back));
+    let reply = tess_net::udp_recv_from_timeout(a, 1024, 3000)?;
+    let reply_data = tess_net::payload_bytes(reply)?;
+    tess_net::payload_release(reply)?;
+    let reply_from = tess_net::udp_last_from_addr(a)?;
+    print(format("a received '{}' from {}\n", tess_net::bytes_to_string(&reply_data)?, reply_from));
+    tess_net::udp_close(a)?;
+    tess_net::udp_close(b)?;
+    return ok(());
+}
+
+fn main() -> Result<Unit, Error> {
+    let args = cli::args();
+    if (args.len() < 2) {
+        print_usage();
+        return err(Error::new("missing command"));
+    }
+    let command = args[1];
+    if (command == "tcp-server") {
+        return run_tcp_server();
+    }
+    if (command == "tcp-client") {
+        return run_tcp_client();
+    }
+    if (command == "udp-echo") {
+        return run_udp_echo();
+    }
+    print_usage();
+    return err(Error::new(format("unknown command: {}", command)));
+}

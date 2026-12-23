@@ -28,8 +28,10 @@ tests/
   net_posix_test.tess     POSIX 后端源码 API 测试（需在 Linux x86-64 上运行）
   net_plugin_smoke.tess   L2 插件导出层冒烟校验程序（tessc run）
 examples/
-  win/     Windows L2 插件宿主示例（TCP 回显服务端/客户端、UDP 回环）
-  posix/   POSIX L2 插件宿主示例（同上）
+  tess.toml           独立示例项目清单（[package]/[build]/[plugins.tess_net]，tlb 引用同目录 tess.net.0.1.0.tlb）
+  src/main.tess       单入口示例宿主（子命令：tcp-server / tcp-client / udp-echo）
+  README.md           示例项目运行说明
+  tess.net.0.1.0.tlb  示例项目引用的插件专用库（按宿主平台构建，deploy/build.ps1 -OutputDir examples 产出；不纳入 Git）
 ```
 
 ## 平台、L2 插件包与导入方式
@@ -51,14 +53,15 @@ tlb = "dist/tess.net.0.1.0.tlb"   # v0.6.7 插件专用库引用（相对清单�
 ```
 
 宿主源码写 `import plugin::tess_net;`，按扁平导出 API 调用（所有调用返回 `Result<T, Error>`，用 `?` 取值）。
-`tlb` 路径不得包含 `..`，因此示例宿主清单放在仓库根目录，运行示例请在仓库根目录执行。
+`tlb` 路径不得包含 `..`，因此示例项目在 `examples/` 下维护独立清单 `examples/tess.toml`，引用同目录的 `tess.net.0.1.0.tlb`
+（由 `deploy/build.ps1 -OutputDir examples` 产出或从 `dist/` 复制），在 `examples` 目录下运行示例。
 L2 插件默认 `[build] plugin-mode = "static"`，会把 `.tlb` 中的插件源码解包并直接编入宿主可执行文件（无需再写 `source`/`abi`）；
 `[plugins.<别名>]` 已移除 `path` 字段（v0.6.7 出现即报 `E9004`）。
 3. **源码统一入口 `src/net/net.tess`**（测试/开发时直接引用）：对外暴露与平台后端完全一致的面向对象公开 API
    （Struct/枚举/方法），当前源文件以 `win.tess` 为后端。
 
 ```tess
-// 推荐：L2 插件宿主（examples 中使用；需先执行 deploy/build.ps1 编译 .tlb）
+// 推荐：L2 插件宿主（examples 中使用；需先执行 deploy/build.ps1 -OutputDir examples 编译 .tlb）
 import plugin::tess_net;
 
 // 或直接使用源码入口（仅 Windows 宿主可直接编译 win 后端）
@@ -108,7 +111,7 @@ powershell -File deploy/build.ps1 -SourceDir src/net -OutputDir dist -Platform w
 - **dynamic 模式限制**：tessc 0.6.7 的自研 `tess-link` 在 Windows 链接 cdylib 时仍未传递 `extern "ws2_32.dll"` 导入声明，
   Windows 宿主上 dynamic 宿主不可用；默认 `plugin-mode = "static"`（通过 `.tlb` 解包源码编入宿主）。
 
-运行示例前请先执行一次打包脚本以编译 `.tlb`。
+运行示例前请先执行打包脚本并把 `.tlb` 输出到示例项目目录（`deploy/build.ps1 -OutputDir examples`，或从 `dist/` 复制）。
 
 ## 快速开始（L2 插件宿主）
 
@@ -175,12 +178,19 @@ fn main() -> Result<Unit, Error> {
 }
 ```
 
-完整示例见 `examples/win/`、`examples/posix/`（仓库根目录执行）：
+完整示例为 `examples/` 下的独立示例项目（独立 `tess.toml` 清单，单入口 `src/main.tess` 提供三个子命令）。先在仓库根目录构建示例引用的 `.tlb`：
+
+```powershell
+powershell -File deploy/build.ps1 -OutputDir examples
+```
+
+再进入 `examples` 目录运行（Linux 宿主使用 `pwsh -File deploy/build.ps1 -Platform posix -OutputDir examples`）：
 
 ```bash
-tessc run examples/win/tcp_echo_server.tess -- 9000
-tessc run examples/win/tcp_echo_client.tess -- 127.0.0.1 9000 "hello"
-tessc run examples/win/udp_echo.tess
+cd examples
+tessc run src/main.tess -- tcp-server 9000
+tessc run src/main.tess -- tcp-client 127.0.0.1 9000 "hello"
+tessc run src/main.tess -- udp-echo
 ```
 
 ## L2 插件扁平导出 API
@@ -400,10 +410,12 @@ tessc test tests/net_win_test.tess
 # L2 插件导出层冒烟校验（元数据/工具/解析/TCP 回环/UDP 回环）
 tessc run tests/net_plugin_smoke.tess
 
-# 示例端到端（仓库根目录）
-tessc run examples/win/tcp_echo_server.tess -- 9000
-tessc run examples/win/tcp_echo_client.tess -- 127.0.0.1 9000 "hello"
-tessc run examples/win/udp_echo.tess
+# 示例端到端（独立示例项目；先确保 examples/tess.net.0.1.0.tlb 已按宿主平台构建，如 deploy/build.ps1 -OutputDir examples）
+cd examples
+tessc run src/main.tess -- tcp-server 9000
+tessc run src/main.tess -- tcp-client 127.0.0.1 9000 "hello"
+tessc run src/main.tess -- udp-echo
+cd ..
 
 # POSIX 插件打包（Windows 上可验证打包机制；Linux 实测请在 Linux 宿主执行）
 powershell -File deploy/build.ps1 -Platform posix
@@ -411,7 +423,8 @@ powershell -File deploy/build.ps1 -Platform posix
 # Linux x86-64 宿主（需在 Linux 上执行）
 tessc check src/net/posix.tess
 tessc test tests/net_posix_test.tess
-tessc run examples/posix/udp_echo.tess
+pwsh -File deploy/build.ps1 -Platform posix -OutputDir examples
+(cd examples && tessc run src/main.tess -- udp-echo)
 ```
 
 参考文档：`X:\Project.Github\delly-net\Tess\doc\开发手册\Tess开发手册-v0.6.7.md`（v0.6.7，第 10.4 节 `tess.toml`、第 12.2 节 L2 插件与 `.tlb` 打包）。

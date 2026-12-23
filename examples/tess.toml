@@ -1,0 +1,9 @@
+[package]
+name = "tess_net_examples"
+version = "0.1.0"
+
+[build]
+plugin-mode = "static"
+
+[plugins.tess_net]
+tlb = "tess.net.0.1.0.tlb"
