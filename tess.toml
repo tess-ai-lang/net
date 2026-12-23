@@ -95,5 +95,4 @@ udp_close = { symbol = "tess_net_udp_close" }
 plugin-mode = "static"
 
 [plugins.tess_net]
-abi = "packages/tess.net.tessabi.json"
-source = "packages/tess.net.tess"
+tlb = "packages/tess.net.tlb"

@@ -2,10 +2,10 @@
 //
 // 本文件由 deploy/build.ps1 复制为 packages/tess.net.tess（替换 __VERSION__ / __PLATFORM__），
 // 与同目录的 common.tess 与 backend.tess（宿主平台后端）
-// 共同构成 L2 插件源码：既作为 cdylib 根，也作为 static 插件 source。
+// 共同构成 L2 插件源码：作为 [lib] root 与独立 .tlb 插件库（v0.6.7）的构建入口。
 // 约定：
 // - 导出函数通过 common:: / backend:: 限定调用底层实现；
-// - 导出函数签名须满足 Tess v0.6.2 L2 插件的 FFI 安全类型集；
+// - 导出函数签名须满足 Tess v0.6.7 L2 插件的 FFI 安全类型集；
 // - 套接字与载荷通过原生控制块（Int 指针）表示，控制块由 backend::alloc_zero 分配。
 
 import "common.tess" as common;

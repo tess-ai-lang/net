@@ -19,22 +19,26 @@ lib/net/
   win.tess           Windows x86-64 后端（ws2_32.dll + kernel32.dll 堆分配）
   posix.tess         Linux x86-64 后端（libc.so.6，select 由 poll 实现）
 deploy/
-  build.ps1          打包脚本：组织参数、拷贝插件源码并调用 tessc，生成 L2 插件包
+  build.ps1          打包脚本：组织参数、拷贝插件源码并调用 tessc，生成 L2 插件包（含 .tlb 专用库）
   plugin_exports.tess  L2 插件根模块模板（多文件插件源码的导出层，import 同目录 common/backend）
-  tess.net.tessabi.json ABI 契约种子（tessc 0.6.2 `build --lib` 暂不支持多文件根，升级前兜底）
+  tess.net.tessabi.json ABI 契约种子（tessc 0.6.7 `build --lib` 仍不支持多文件根，构建失败时兜底）
   output/
     tess.net-<version>-<platform>/
-      tess.net.tess             插件根模块（导出层，static 模式 source）
+      tess.net.tess             插件根模块（导出层，[lib] root）
       common.tess               共享辅助源码（同目录模块）
       backend.tess              宿主平台后端源码（同目录模块）
-      tess.net.tessabi.json     ABI 契约清单
-      tess.net.dll / .so        插件动态库（dynamic 模式 path；tessc 暂未产出时不含）
-      tess.toml                 插件包清单
+      tess.net.tessabi.json     ABI 契约清单（由 .tlb 归档刷新）
+      tess.net.tlb              插件专用库（v0.6.7，含 ABI/头文件/plugin.mb/源码）
+      tess_net.h                生成的 C 头文件（由 .tlb 归档刷新）
+      tess.net.dll / .so        插件动态库（`--lib` 产物；多文件根支持前不含）
+      tess.toml                 插件包清单（[plugins.tess_net] 使用 tlb 引用）
 packages/
-  tess.net.tess       稳定插件根模块路径（示例/测试宿主清单引用）
+  tess.net.tess       稳定插件根模块路径（[lib] root 与 .tlb 源码入口）
   common.tess         稳定共享辅助源码（同目录模块）
   backend.tess        稳定宿主平台后端源码（同目录模块）
-  tess.net.tessabi.json  稳定 ABI 契约路径
+  tess.net.tessabi.json  稳定 ABI 契约路径（由 .tlb 归档刷新）
+  tess.net.tlb        稳定插件专用库路径（根 tess.toml 引用）
+  tess_net.h          稳定 C 头文件路径
 tests/
   net_win_test.tess       Windows 后端源码 API 测试（tessc test）
   net_posix_test.tess     POSIX 后端源码 API 测试（需在 Linux x86-64 上运行）
@@ -58,14 +62,13 @@ Tess 的 `extern "库名"` 是编译期静态绑定（Windows 为 `ws2_32.dll`�
 
 ```toml
 [plugins.tess_net]
-abi = "packages/tess.net.tessabi.json"
-source = "packages/tess.net.tess"   # static 模式必需（相对清单目录，不得含 ..）
+tlb = "packages/tess.net.tlb"   # v0.6.7 插件专用库引用（相对清单目录，不得含 ..）
 ```
 
 宿主源码写 `import plugin::tess_net;`，按扁平导出 API 调用（所有调用返回 `Result<T, Error>`，用 `?` 取值）。
-`abi` / `source` 路径不得包含 `..`，因此示例宿主清单放在仓库根目录，运行示例请在仓库根目录执行。
-L2 插件 static 模式会把插件源码直接编入宿主可执行文件；dynamic 模式在 `tess.toml` 中改用 `path = ".../tess.net.dll"` 并设置
-`[build] plugin-mode = "dynamic"`。
+`tlb` 路径不得包含 `..`，因此示例宿主清单放在仓库根目录，运行示例请在仓库根目录执行。
+L2 插件默认 `[build] plugin-mode = "static"`，会把 `.tlb` 中的插件源码解包并直接编入宿主可执行文件（无需再写 `source`/`abi`）；
+`[plugins.<别名>]` 已移除 `path` 字段（v0.6.7 出现即报 `E9004`）。
 3. **源码统一入口 `lib/net/net.tess`**（测试/开发时直接引用）：对外暴露与平台后端完全一致的面向对象公开 API
    （Struct/枚举/方法），当前源文件以 `win.tess` 为后端。
 
@@ -81,7 +84,7 @@ import "lib/net/win.tess" as net;    // Windows x86-64
 import "lib/net/posix.tess" as net;  // Linux x86-64
 ```
 
-- Windows 后端已在本机（Windows 11 x64, tessc 0.6.2.0）完成全量实测（源码 API、L2 插件、示例端到端）。
+- Windows 后端已在本机（Windows 11 x64, tessc 0.6.7.0）完成全量实测（源码 API、L2 插件包、示例端到端）。
 - POSIX 后端按 Linux x86-64 / glibc 结构布局与 ABI 编写，并通过 `tessc check` 与 MIR 降级校验，
   **未在 Linux 宿主上实际运行验证**，请在 Linux 环境执行 `tessc test tests/net_posix_test.tess` 复核。
 
@@ -106,23 +109,27 @@ powershell -ExecutionPolicy Bypass -File deploy/build.ps1 -OutputDir deploy/outp
 | --- | --- |
 | `deploy/output/tess.net-<version>-<platform>/tess.net.tess` | 插件根模块（扁平导出层，VERSION 与平台元数据已注入） |
 | `deploy/output/tess.net-<version>-<platform>/common.tess`、`backend.tess` | 同目录插件源码模块（共享辅助 + 宿主平台后端） |
-| `deploy/output/tess.net-<version>-<platform>/tess.net.tessabi.json` | ABI 契约清单 |
-| `deploy/output/tess.net-<version>-<platform>/tess.net.dll` / `.so` | 插件动态库（dynamic 模式用；见下方限制） |
-| `deploy/output/tess.net-<version>-<platform>/tess.toml` | 插件包清单（`[package]`/`[lib]`/`[lib.exports]`/`[build]`/`[plugins.tess_net]`） |
-| `packages/tess.net.tess`、`packages/common.tess`、`packages/backend.tess`、`packages/tess.net.tessabi.json` | 稳定包路径，供根 `tess.toml` 与示例宿主引用 |
-| `tess.toml` | 仓库根插件/宿主清单（版本号与导出表自动同步） |
+| `deploy/output/tess.net-<version>-<platform>/tess.net.tessabi.json` | ABI 契约清单（由 `.tlb` 归档刷新） |
+| `deploy/output/tess.net-<version>-<platform>/tess.net.tlb` | 插件专用库（v0.6.7；含 `tlb.json`、ABI、头文件、`plugin.mb` 与源码） |
+| `deploy/output/tess.net-<version>-<platform>/tess_net.h` | 生成的 C 头文件（由 `.tlb` 归档刷新） |
+| `deploy/output/tess.net-<version>-<platform>/tess.net.dll` / `.so` | 插件动态库（`--lib` 产物；多文件根支持前不含，见下方限制） |
+| `deploy/output/tess.net-<version>-<platform>/tess.toml` | 插件包清单（`[package]`/`[lib]`/`[lib.exports]`/`[build]`/`[plugins.tess_net]`，插件以 `tlb` 引用） |
+| `packages/tess.net.tess`、`packages/common.tess`、`packages/backend.tess`、`packages/tess.net.tessabi.json`、`packages/tess.net.tlb`、`packages/tess_net.h` | 稳定包路径，供根 `tess.toml` 与示例宿主引用 |
+| `tess.toml` | 仓库根插件/宿主清单（版本号与导出表自动同步，`[plugins.tess_net]` 使用 `tlb` 引用） |
 
 打包脚本处理要点：
 
 - 脚本只做**参数组织、文件拷贝/占位替换与 `tessc` 调用**，不做源码合并或文本重写；
 - 复制 `lib/net/common.tess` → `common.tess`、`lib/net/win.tess|posix.tess` → `backend.tess`，渲染 `plugin_exports.tess`
   （替换 `__VERSION__` / `__PLATFORM__`）为 `tess.net.tess`；
-- 由根模块 `pub fn` 自动生成 `[lib.exports]`，调用 `tessc check lib tests examples packages/tess.net.tess` 校验，
-  再调用 `tessc build --lib --manifest tess.toml` 尝试刷新 ABI 与动态库；重复执行结果一致（幂等）。
-- **ABI 生成现状（tessc 0.6.2）**：`tessc build --lib` 暂不支持根模块 `import`，多文件插件根会报 `E3001 undefined function`，
-  因此脚本给出警告并沿用 `deploy/tess.net.tessabi.json` 种子作为 ABI 契约（static 模式完整可用），**待 tessc 升级后自动刷新**。
-- **dynamic 模式限制**：tessc 0.6.2 的自研 `tess-link` 在 Windows cdylib 链接时不传递 `extern "ws2_32.dll"` 导入声明，
-  Windows 宿主上 dynamic 模式仍需等待 tessc 升级；Linux 宿主可用 pwsh 运行脚本，产物为 `posix-x64` 包。
+- 由根模块 `pub fn` 自动生成 `[lib.exports]`，清单中 `[plugins.tess_net]` 仅写 `tlb = "..."`（v0.6.7 语法，不含已移除的 `path`）；
+- 调用 `tessc build --plugin-mode=dynamic -o packages/tess.net.tlb packages/tess.net.tess` 独立构建 `.tlb` 专用库，
+  从归档中提取 `tess_net.tessabi.json` 与 `tess_net.h` 刷新包内契约，并执行 `tessc abi verify` 校验；
+  随后调用 `tessc check lib tests examples packages/tess.net.tess` 校验；重复执行结果一致（幂等）。
+- **ABI 生成现状（tessc 0.6.7）**：`tessc build --lib` / `check --lib` 仍不支持根模块 `import`（多文件根报 `E3001 undefined function`），
+  因此脚本以 `.tlb` 归档内的 ABI 为准，`build --lib` 仅作 cdylib 尽力尝试，失败时给出警告并沿用 `deploy/tess.net.tessabi.json` 种子兜底。
+- **dynamic 模式限制**：tessc 0.6.7 的自研 `tess-link` 在 Windows 链接 cdylib 时仍未传递 `extern "ws2_32.dll"` 导入声明，
+  Windows 宿主上 dynamic 构建暂不可用；默认 `plugin-mode = "static"`（通过 `.tlb` 解包源码编入宿主）。Linux 宿主可用 pwsh 运行脚本，产物为 `posix-x64` 包。
 
 运行示例前请先执行一次打包脚本以生成/刷新 `packages/` 与根 `tess.toml`。
 
@@ -203,9 +210,9 @@ tessc run examples/win/udp_echo.tess
 
 > 所有导出函数在宿主侧均以 `tess_net::<name>(...)` 调用并返回 `Result<T, Error>`（用 `?` 取值）。
 > `timeout_ms < 0` 表示无限阻塞；`timeout_ms >= 0` 表示毫秒级超时。
-> 因 Tess v0.6.2 L2 插件只支持 FFI 安全类型（标量 / `&String` / `&[UInt8]` / 字符串与标量数组 / `Result<标量|String|Unit, Error>`），
+> 因 Tess L2 插件只支持 FFI 安全类型（标量 / `&String` / `&[UInt8]` / 字符串与标量数组 / `Result<标量|String|Unit, Error>`），
 > 套接字以 `Int` 句柄表示，二进制读结果以**载荷句柄**（`Int`）表示。
-> 另：tessc 0.6.2 的 ABI 解析器在 `Result<[T], Error>` 上存在缺陷（数组载荷被折叠为 `[Unit]` 而报 E9002），故二进制读函数改为返回载荷句柄。
+> 另：早期 tessc（0.6.2）的 ABI 解析器在 `Result<[T], Error>` 上存在缺陷（数组载荷被折叠为 `[Unit]` 而报 E9002），故二进制读函数改为返回载荷句柄。
 
 ### 元数据与平台
 
@@ -393,13 +400,13 @@ match (r) {
 9. **插件包与运行平台**：插件包内含宿主平台对应的后端源码；运行期 `OS` 环境变量与包后端不匹配时，
    创建类入口（`resolve*` / `tcp_connect*` / `tcp_listen*` / `udp_bind` / `udp_connect` 及所有句柄操作）返回
    `unsupported platform:` 错误。跨平台发布请在对应平台上运行 `deploy/build.ps1` 重新生成插件包（`-Version` 可覆盖版本号）。
-10. **Tess 0.6.2 插件限制**：
+10. **Tess v0.6.7 插件限制与现状**：
     - 插件导出不支持 Struct/枚举返回值与 StructRef 参数，故使用 `Int` 句柄/载荷句柄；
-    - `Result<[T], Error>` 签名会触发编译器 E9002 缺陷，二进制读数据通过载荷句柄返回；
-    - `tessc test` 命令暂不加载宿主插件清单，插件校验程序需用 `tessc run` 运行；
+    - `Result<[T], Error>` 签名在早期 ABI 解析中存在缺陷（E9002），二进制读数据通过载荷句柄返回；
+    - 插件校验程序使用 `tessc run tests/net_plugin_smoke.tess` 运行；
     - Windows 宿主 `tessc build --lib` 无法为含 `ws2_32.dll` 导入的插件链接动态库，dynamic 模式需在 Linux 宿主或后续 tessc 版本验证；
-    - tessc 0.6.2 的 `tessc build --lib` 尚不解析根模块 `import`（多文件根报 E3001），ABI 自动刷新与 cdylib 构建等待 tessc 升级，
-      当前使用 `deploy/tess.net.tessabi.json` 种子，static 插件宿主可正常编译运行。
+    - tessc 0.6.7 的 `tessc build --lib` 仍不解析根模块 `import`（多文件根报 E3001），cdylib 构建等待 tessc 升级；
+      发布脚本以 `build --plugin-mode=dynamic` 独立产出 `.tlb` 专用库并由其刷新 ABI/头文件，`deploy/tess.net.tessabi.json` 保留为兜底种子，static 插件宿主可正常编译运行。
 
 ## 开发与验证
 
@@ -428,4 +435,4 @@ tessc test tests/net_posix_test.tess
 tessc run examples/posix/udp_echo.tess
 ```
 
-参考文档：`X:\Project.Github\delly-net\Tess\doc\开发手册\Tess开发手册-v0.6.2.md`（v0.6.2，第 12.2 章 L2 插件）。
+参考文档：`X:\Project.Github\delly-net\Tess\doc\开发手册\Tess开发手册-v0.6.7.md`（v0.6.7，第 10.4 节 `tess.toml`、第 12.2 节 L2 插件与 `.tlb` 打包）。
