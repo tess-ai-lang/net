@@ -1,0 +1,204 @@
+// Tess.Net L2 插件导出层冒烟校验（仓库根目录运行：tessc run tests/net_plugin_smoke.tess）
+// 说明：tessc 0.6.2 的 `test` 命令不加载宿主插件清单，故以可执行校验程序形式提供。
+// 单线程回环：利用 listen backlog 使 connect 在 accept 之前即可完成。
+
+import plugin::tess_net;
+
+fn expect_int(r: Result<Int, Error>, ctx: String) -> Int {
+    match (r) {
+        case ok(v) => {
+            return v;
+        }
+        case err(e) => {
+            panic(format("{}: {}", ctx, e.message));
+        }
+    }
+}
+
+fn expect_bool(r: Result<Bool, Error>, ctx: String) -> Bool {
+    match (r) {
+        case ok(v) => {
+            return v;
+        }
+        case err(e) => {
+            panic(format("{}: {}", ctx, e.message));
+        }
+    }
+}
+
+fn expect_text(r: Result<String, Error>, ctx: String) -> String {
+    match (r) {
+        case ok(v) => {
+            return v;
+        }
+        case err(e) => {
+            panic(format("{}: {}", ctx, e.message));
+        }
+    }
+}
+
+fn expect_bytes(r: Result<[UInt8], Error>, ctx: String) -> [UInt8] {
+    match (r) {
+        case ok(v) => {
+            return v;
+        }
+        case err(e) => {
+            panic(format("{}: {}", ctx, e.message));
+        }
+    }
+}
+
+fn expect_unit(r: Result<Unit, Error>, ctx: String) -> Unit {
+    match (r) {
+        case ok(_) => {
+            return;
+        }
+        case err(e) => {
+            panic(format("{}: {}", ctx, e.message));
+        }
+    }
+}
+
+fn check_metadata() -> Unit {
+    assert(expect_text(tess_net::package_name(), "package_name") == "tess.net", "package name");
+    assert(expect_text(tess_net::package_version(), "package_version").len() > 0, "package version");
+    assert(expect_text(tess_net::package_platform(), "package_platform") == "win-x64", "package platform");
+    assert(expect_text(tess_net::current_platform(), "current_platform") == "windows", "platform windows");
+    assert(expect_bool(tess_net::is_platform_supported(), "is_platform_supported"), "platform supported");
+    assert(expect_int(tess_net::default_backlog(), "default_backlog") == 128, "backlog");
+    assert(expect_int(tess_net::max_buffer_size(), "max_buffer_size") == 16777216, "max buffer");
+    return;
+}
+
+fn check_helpers() -> Unit {
+    let text = "hello 网络";
+    let bytes = expect_bytes(tess_net::string_to_bytes(&text), "string_to_bytes");
+    assert(bytes.len() > 0, "bytes non-empty");
+    let back = expect_text(tess_net::bytes_to_string(&bytes), "bytes_to_string");
+    assert(back == text, "utf-8 round trip");
+    let handle = expect_int(tess_net::payload_from_bytes(&bytes), "payload_from_bytes");
+    assert(expect_int(tess_net::payload_len(handle), "payload_len") == bytes.len(), "payload length");
+    let copy = expect_bytes(tess_net::payload_bytes(handle), "payload_bytes");
+    assert(copy.len() == bytes.len(), "payload copy length");
+    assert(expect_text(tess_net::payload_text(handle), "payload_text") == text, "payload text");
+    expect_unit(tess_net::payload_release(handle), "payload_release");
+    assert(expect_int(tess_net::payload_len(handle), "payload_len after release") == 0, "released payload");
+
+    let host_ip = "127.0.0.1";
+    assert(expect_text(tess_net::addr_to_string(&host_ip, 80), "addr_to_string") == "127.0.0.1:80", "ipv4 format");
+    let host_v6 = "::1";
+    assert(expect_text(tess_net::addr_to_string(&host_v6, 443), "addr_to_string v6") == "[::1]:443", "ipv6 format");
+
+    let localhost = "localhost";
+    let joined = expect_text(tess_net::resolve(&localhost, 8080), "resolve localhost");
+    assert(joined.len() > 0, "localhost resolves");
+    let count = expect_int(tess_net::resolve_count(&localhost, 8080), "resolve_count");
+    assert(count >= 1, "at least one address");
+    let numeric = expect_text(tess_net::resolve(&host_ip, 80), "resolve numeric");
+    assert(numeric.contains("127.0.0.1:80"), "numeric address text");
+
+    match (tess_net::tcp_connect(&host_ip, 0)) {
+        case ok(_) => {
+            panic("port 0 must fail");
+        }
+        case err(e) => {
+            let msg = e.message;
+            assert(expect_bool(tess_net::is_invalid_argument(&msg), "is_invalid_argument"), "invalid argument prefix");
+        }
+    }
+    let timeout_msg = "timeout: recv timed out";
+    assert(expect_bool(tess_net::is_timeout(&timeout_msg), "is_timeout"), "timeout detection");
+    let kind = "timeout";
+    assert(expect_bool(tess_net::is_error_kind(&timeout_msg, &kind), "is_error_kind"), "generic kind");
+    return;
+}
+
+fn check_tcp() -> Unit {
+    let host = "127.0.0.1";
+    let listener = expect_int(tess_net::tcp_listen(&host, 0), "tcp_listen");
+    let port = expect_int(tess_net::listener_local_port(listener), "listener_local_port");
+    assert(port > 0, "bound port");
+    let listen_addr = expect_text(tess_net::listener_local_addr(listener), "listener_local_addr");
+    assert(listen_addr.contains("127.0.0.1:"), "listener address text");
+    assert(!expect_bool(tess_net::listener_is_closed(listener), "listener_is_closed"), "listener open");
+
+    let client = expect_int(tess_net::tcp_connect_timeout(&host, port, 3000), "tcp_connect_timeout");
+    let server_side = expect_int(tess_net::listener_accept_timeout(listener, 3000), "listener_accept_timeout");
+    assert(expect_int(tess_net::stream_peer_port(client), "stream_peer_port") == port, "peer port");
+    assert(expect_int(tess_net::stream_local_port(server_side), "stream_local_port") == port, "local port");
+
+    let text = "ping";
+    let data = expect_bytes(tess_net::string_to_bytes(&text), "string_to_bytes");
+    expect_unit(tess_net::stream_write_all(client, &data), "stream_write_all");
+
+    let payload = expect_int(tess_net::stream_read_timeout(server_side, 64, 3000), "stream_read_timeout");
+    let received = expect_bytes(tess_net::payload_bytes(payload), "payload_bytes");
+    expect_unit(tess_net::payload_release(payload), "payload_release");
+    assert(received.len() == 4, "received 4 bytes");
+    assert(expect_text(tess_net::bytes_to_string(&received), "bytes_to_string") == "ping", "received text");
+
+    expect_unit(tess_net::stream_write_all(server_side, &received), "stream_write_all echo");
+    let echo_payload = expect_int(tess_net::stream_read_exact_timeout(client, 4, 3000), "stream_read_exact_timeout");
+    let echoed = expect_bytes(tess_net::payload_bytes(echo_payload), "payload_bytes echo");
+    expect_unit(tess_net::payload_release(echo_payload), "payload_release echo");
+    assert(expect_text(tess_net::bytes_to_string(&echoed), "bytes_to_string echo") == "ping", "echo text");
+
+    expect_unit(tess_net::stream_set_nodelay(client, true), "stream_set_nodelay");
+    expect_unit(tess_net::stream_set_keepalive(client, true), "stream_set_keepalive");
+    expect_unit(tess_net::stream_shutdown(client, 1), "stream_shutdown");
+    expect_unit(tess_net::stream_close(client), "stream_close");
+    expect_unit(tess_net::stream_close(server_side), "stream_close server");
+    assert(expect_bool(tess_net::stream_is_closed(client), "stream_is_closed"), "stream closed");
+    expect_unit(tess_net::listener_close(listener), "listener_close");
+    assert(expect_bool(tess_net::listener_is_closed(listener), "listener_is_closed after"), "listener closed");
+    return;
+}
+
+fn check_udp() -> Unit {
+    let host = "127.0.0.1";
+    let a = expect_int(tess_net::udp_bind(&host, 0), "udp_bind a");
+    let b = expect_int(tess_net::udp_bind(&host, 0), "udp_bind b");
+    let aport = expect_int(tess_net::udp_local_port(a), "udp_local_port a");
+    let bport = expect_int(tess_net::udp_local_port(b), "udp_local_port b");
+    assert(aport > 0 && bport > 0, "udp ports");
+    let local_addr = expect_text(tess_net::udp_local_addr(a), "udp_local_addr");
+    assert(local_addr.contains("127.0.0.1:"), "udp local addr text");
+
+    let text = "hello udp";
+    let payload = expect_bytes(tess_net::string_to_bytes(&text), "string_to_bytes");
+    let sent = expect_int(tess_net::udp_send_to(a, &payload, &host, bport), "udp_send_to");
+    assert(sent == 9, "sent 9 bytes");
+
+    let dgram = expect_int(tess_net::udp_recv_from_timeout(b, 1024, 3000), "udp_recv_from_timeout");
+    let data = expect_bytes(tess_net::payload_bytes(dgram), "payload_bytes udp");
+    expect_unit(tess_net::payload_release(dgram), "payload_release udp");
+    assert(expect_text(tess_net::bytes_to_string(&data), "bytes_to_string udp") == "hello udp", "udp payload");
+    let from_ip = expect_text(tess_net::udp_last_from_ip(b), "udp_last_from_ip");
+    let from_port = expect_int(tess_net::udp_last_from_port(b), "udp_last_from_port");
+    let from_addr = expect_text(tess_net::udp_last_from_addr(b), "udp_last_from_addr");
+    assert(from_ip == "127.0.0.1", "udp from ip");
+    assert(from_port == aport, "udp from port");
+    assert(from_addr == local_addr, "udp from address");
+
+    let back = expect_int(tess_net::udp_send_to(b, &data, &from_ip, from_port), "udp_send_to back");
+    assert(back == 9, "echoed 9 bytes");
+    let reply = expect_int(tess_net::udp_recv_from_timeout(a, 1024, 3000), "udp_recv_from_timeout a");
+    let reply_data = expect_bytes(tess_net::payload_bytes(reply), "payload_bytes reply");
+    expect_unit(tess_net::payload_release(reply), "payload_release reply");
+    assert(expect_text(tess_net::bytes_to_string(&reply_data), "bytes_to_string reply") == "hello udp", "reply payload");
+    expect_unit(tess_net::udp_set_broadcast(a, true), "udp_set_broadcast");
+    expect_unit(tess_net::udp_set_reuse_addr(a, true), "udp_set_reuse_addr");
+    expect_unit(tess_net::udp_close(a), "udp_close a");
+    expect_unit(tess_net::udp_close(b), "udp_close b");
+    assert(expect_bool(tess_net::udp_is_closed(a), "udp_is_closed"), "udp closed");
+    return;
+}
+
+fn main() -> Result<Unit, Error> {
+    check_metadata();
+    check_helpers();
+    check_tcp();
+    check_udp();
+    print("plugin smoke: ok\n");
+    return ok(());
+}

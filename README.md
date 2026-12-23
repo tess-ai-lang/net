@@ -1,6 +1,6 @@
 # Tess.Net — Tess 语言标准 Socket 网络库
 
-使用 [Tess](https://github.com/) 语言封装标准 Socket 网络通信能力为可直接 `import` 的库，覆盖：
+使用 [Tess](https://github.com/) 语言封装标准 Socket 网络通信能力，并以 **L2 插件包（包含源码）** 形式发布，覆盖：
 
 - **TCP**：客户端连接（支持连接超时）、服务端监听/接受（支持接受超时）、阻塞/超时/精确长度收发、发送全部、半关闭（Read / Write / Both）
 - **UDP**：绑定、已连接套接字、`send_to` / `recv_from` / `send` / `recv`、超时接收
@@ -11,49 +11,139 @@
 ## 目录结构
 
 ```text
+VERSION              插件包版本号源文件（默认 0.1.0）
+tess.toml            仓库根 L2 插件清单（由 build.ps1 生成；[package]/[lib]/[lib.exports]/[build]/[plugins.tess_net]）
 lib/net/
-  common.tess   共享辅助（平台无关）：字节/字符串转换、原生内存读写、sockaddr 解析、IP 格式化、错误类别判定
-  win.tess      Windows x86-64 后端（ws2_32.dll + kernel32.dll 堆分配）
-  posix.tess    Linux x86-64 后端（libc.so.6，select 由 poll 实现）
+  net.tess           源码统一入口（面向对象 API，供源码导入与测试使用）
+  common.tess        共享辅助（平台无关）：字节/字符串转换、原生内存读写、sockaddr 解析、IP 格式化、错误类别判定、平台探测
+  win.tess           Windows x86-64 后端（ws2_32.dll + kernel32.dll 堆分配）
+  posix.tess         Linux x86-64 后端（libc.so.6，select 由 poll 实现）
+deploy/
+  build.ps1          打包脚本：组织参数、拷贝插件源码并调用 tessc，生成 L2 插件包
+  plugin_exports.tess  L2 插件根模块模板（多文件插件源码的导出层，import 同目录 common/backend）
+  tess.net.tessabi.json ABI 契约种子（tessc 0.6.2 `build --lib` 暂不支持多文件根，升级前兜底）
+  output/
+    tess.net-<version>-<platform>/
+      tess.net.tess             插件根模块（导出层，static 模式 source）
+      common.tess               共享辅助源码（同目录模块）
+      backend.tess              宿主平台后端源码（同目录模块）
+      tess.net.tessabi.json     ABI 契约清单
+      tess.net.dll / .so        插件动态库（dynamic 模式 path；tessc 暂未产出时不含）
+      tess.toml                 插件包清单
+packages/
+  tess.net.tess       稳定插件根模块路径（示例/测试宿主清单引用）
+  common.tess         稳定共享辅助源码（同目录模块）
+  backend.tess        稳定宿主平台后端源码（同目录模块）
+  tess.net.tessabi.json  稳定 ABI 契约路径
 tests/
-  net_win_test.tess     Windows 后端测试（本机实测通过）
-  net_posix_test.tess   POSIX 后端测试（需在 Linux x86-64 上运行）
+  net_win_test.tess       Windows 后端源码 API 测试（tessc test）
+  net_posix_test.tess     POSIX 后端源码 API 测试（需在 Linux x86-64 上运行）
+  net_plugin_smoke.tess   L2 插件导出层冒烟校验程序（tessc run）
 examples/
-  win/     Windows 后端示例（TCP 回显服务端/客户端、UDP 回环）
-  posix/   POSIX 后端示例（同上）
+  win/     Windows L2 插件宿主示例（TCP 回显服务端/客户端、UDP 回环）
+  posix/   POSIX L2 插件宿主示例（同上）
 ```
 
-## 平台与导入方式
+## 平台、L2 插件包与导入方式
 
 Tess 的 `extern "库名"` 是编译期静态绑定（Windows 为 `ws2_32.dll`，Linux 为 `libc.so.6`），且语言没有条件编译，
-因此库提供 **API 完全一致的平台双入口**，按运行平台选择导入路径：
+同一个编译单元无法同时链接 `win.tess` 与 `posix.tess`（链接器会报符号多库绑定冲突）。因此：
 
-```tess
-// Windows x86-64
-import "lib/net/win.tess" as net;
+1. **L2 插件包（正式消费方式）**：`deploy/build.ps1` 按宿主平台选择后端，把 `lib/net/common.tess` 与宿主平台后端分别复制为
+   插件包同目录的 `common.tess` / `backend.tess`，并把 `deploy/plugin_exports.tess` 渲染为根模块 `tess.net.tess`
+   （`import "common.tess" as common;` / `import "backend.tess" as backend;`），组成**多文件源码**的 L2 插件包。
+   插件源码内各入口在运行期通过环境变量 `OS`（Windows 为 `Windows_NT`，缺失视为 POSIX）判断操作系统类型，
+   平台不匹配时创建类入口返回 `unsupported platform:` 错误。
+2. **宿主导入方式**：宿主项目在根目录 `tess.toml` 声明插件：
 
-// Linux x86-64
-import "lib/net/posix.tess" as net;
+```toml
+[plugins.tess_net]
+abi = "packages/tess.net.tessabi.json"
+source = "packages/tess.net.tess"   # static 模式必需（相对清单目录，不得含 ..）
 ```
 
-- Windows 后端已在本机（Windows 11 x64, tessc 0.6.2.0）完成全量实测。
+宿主源码写 `import plugin::tess_net;`，按扁平导出 API 调用（所有调用返回 `Result<T, Error>`，用 `?` 取值）。
+`abi` / `source` 路径不得包含 `..`，因此示例宿主清单放在仓库根目录，运行示例请在仓库根目录执行。
+L2 插件 static 模式会把插件源码直接编入宿主可执行文件；dynamic 模式在 `tess.toml` 中改用 `path = ".../tess.net.dll"` 并设置
+`[build] plugin-mode = "dynamic"`。
+3. **源码统一入口 `lib/net/net.tess`**（测试/开发时直接引用）：对外暴露与平台后端完全一致的面向对象公开 API
+   （Struct/枚举/方法），当前源文件以 `win.tess` 为后端。
+
+```tess
+// 推荐：L2 插件宿主（examples 中使用；需先执行构建生成 packages/ 与 tess.toml）
+import plugin::tess_net;
+
+// 或直接使用源码入口（仅 Windows 宿主可直接编译 win 后端）
+import "lib/net/net.tess" as net;
+
+// 底层后端源码（仅测试/开发时直接引用）
+import "lib/net/win.tess" as net;    // Windows x86-64
+import "lib/net/posix.tess" as net;  // Linux x86-64
+```
+
+- Windows 后端已在本机（Windows 11 x64, tessc 0.6.2.0）完成全量实测（源码 API、L2 插件、示例端到端）。
 - POSIX 后端按 Linux x86-64 / glibc 结构布局与 ABI 编写，并通过 `tessc check` 与 MIR 降级校验，
   **未在 Linux 宿主上实际运行验证**，请在 Linux 环境执行 `tessc test tests/net_posix_test.tess` 复核。
 
-## 快速开始
+## 打包与产物
+
+`deploy/build.ps1` 在 Windows 环境（PowerShell 5.1 / PowerShell 7+，其它平台可用 pwsh）执行打包：
+
+```powershell
+# 读取根目录 VERSION（默认 0.1.0）打包
+powershell -ExecutionPolicy Bypass -File deploy/build.ps1
+
+# 指定版本号覆盖 VERSION
+powershell -ExecutionPolicy Bypass -File deploy/build.ps1 -Version 0.2.0
+
+# 可选的输出目录/包目录参数
+powershell -ExecutionPolicy Bypass -File deploy/build.ps1 -OutputDir deploy/output -PackageDir packages
+```
+
+产物：
+
+| 路径 | 说明 |
+| --- | --- |
+| `deploy/output/tess.net-<version>-<platform>/tess.net.tess` | 插件根模块（扁平导出层，VERSION 与平台元数据已注入） |
+| `deploy/output/tess.net-<version>-<platform>/common.tess`、`backend.tess` | 同目录插件源码模块（共享辅助 + 宿主平台后端） |
+| `deploy/output/tess.net-<version>-<platform>/tess.net.tessabi.json` | ABI 契约清单 |
+| `deploy/output/tess.net-<version>-<platform>/tess.net.dll` / `.so` | 插件动态库（dynamic 模式用；见下方限制） |
+| `deploy/output/tess.net-<version>-<platform>/tess.toml` | 插件包清单（`[package]`/`[lib]`/`[lib.exports]`/`[build]`/`[plugins.tess_net]`） |
+| `packages/tess.net.tess`、`packages/common.tess`、`packages/backend.tess`、`packages/tess.net.tessabi.json` | 稳定包路径，供根 `tess.toml` 与示例宿主引用 |
+| `tess.toml` | 仓库根插件/宿主清单（版本号与导出表自动同步） |
+
+打包脚本处理要点：
+
+- 脚本只做**参数组织、文件拷贝/占位替换与 `tessc` 调用**，不做源码合并或文本重写；
+- 复制 `lib/net/common.tess` → `common.tess`、`lib/net/win.tess|posix.tess` → `backend.tess`，渲染 `plugin_exports.tess`
+  （替换 `__VERSION__` / `__PLATFORM__`）为 `tess.net.tess`；
+- 由根模块 `pub fn` 自动生成 `[lib.exports]`，调用 `tessc check lib tests examples packages/tess.net.tess` 校验，
+  再调用 `tessc build --lib --manifest tess.toml` 尝试刷新 ABI 与动态库；重复执行结果一致（幂等）。
+- **ABI 生成现状（tessc 0.6.2）**：`tessc build --lib` 暂不支持根模块 `import`，多文件插件根会报 `E3001 undefined function`，
+  因此脚本给出警告并沿用 `deploy/tess.net.tessabi.json` 种子作为 ABI 契约（static 模式完整可用），**待 tessc 升级后自动刷新**。
+- **dynamic 模式限制**：tessc 0.6.2 的自研 `tess-link` 在 Windows cdylib 链接时不传递 `extern "ws2_32.dll"` 导入声明，
+  Windows 宿主上 dynamic 模式仍需等待 tessc 升级；Linux 宿主可用 pwsh 运行脚本，产物为 `posix-x64` 包。
+
+运行示例前请先执行一次打包脚本以生成/刷新 `packages/` 与根 `tess.toml`。
+
+## 快速开始（L2 插件宿主）
 
 ### TCP 客户端
 
 ```tess
-import "lib/net/win.tess" as net;
+import plugin::tess_net;
 
 fn main() -> Result<Unit, Error> {
-    var stream = net::tcp_connect_timeout("127.0.0.1", 9000, 5000)?;
-    stream.write_all_text("hello")?;
-    stream.shutdown(net::Shutdown::Write)?;
-    let reply = stream.read_exact_timeout(5, 5000)?;
-    print(format("reply: {}", net::bytes_to_string(reply)));
-    stream.close();
+    let host = "127.0.0.1";
+    let stream = tess_net::tcp_connect_timeout(&host, 9000, 5000)?;
+    let text = "hello";
+    tess_net::stream_write_all_text(stream, &text)?;
+    tess_net::stream_shutdown(stream, 1)?;
+    let payload = tess_net::stream_read_exact_timeout(stream, 5, 5000)?;
+    let reply = tess_net::payload_bytes(payload)?;
+    tess_net::payload_release(payload)?;
+    print(format("reply: {}", tess_net::bytes_to_string(&reply)?));
+    tess_net::stream_close(stream)?;
     return ok(());
 }
 ```
@@ -61,16 +151,19 @@ fn main() -> Result<Unit, Error> {
 ### TCP 服务端
 
 ```tess
-import "lib/net/win.tess" as net;
+import plugin::tess_net;
 
 fn main() -> Result<Unit, Error> {
-    var listener = net::tcp_listen("127.0.0.1", 9000)?;
-    print(format("listening on {}", net::addr_to_string(listener.local_addr())));
-    var client = listener.accept_timeout(30000)?;
-    let data = client.read_timeout(4096, 30000)?;
-    client.write_all(data)?;
-    client.close();
-    listener.close();
+    let host = "127.0.0.1";
+    let listener = tess_net::tcp_listen(&host, 9000)?;
+    print(format("listening on {}", tess_net::listener_local_addr(listener)?));
+    let client = tess_net::listener_accept_timeout(listener, 30000)?;
+    let payload = tess_net::stream_read_timeout(client, 4096, 30000)?;
+    let data = tess_net::payload_bytes(payload)?;
+    tess_net::payload_release(payload)?;
+    tess_net::stream_write_all(client, &data)?;
+    tess_net::stream_close(client)?;
+    tess_net::listener_close(listener)?;
     return ok(());
 }
 ```
@@ -78,21 +171,27 @@ fn main() -> Result<Unit, Error> {
 ### UDP
 
 ```tess
-import "lib/net/win.tess" as net;
+import plugin::tess_net;
 
 fn main() -> Result<Unit, Error> {
-    var a = net::udp_bind("127.0.0.1", 0)?;
-    var b = net::udp_bind("127.0.0.1", 0)?;
-    a.send_to(net::string_to_bytes("ping"), "127.0.0.1", b.local_addr().port)?;
-    let dgram = b.recv_from_timeout(1024, 3000)?;
-    print(format("from {}: {}", net::addr_to_string(dgram.from), net::bytes_to_string(dgram.data)));
-    a.close();
-    b.close();
+    let host = "127.0.0.1";
+    let a = tess_net::udp_bind(&host, 0)?;
+    let b = tess_net::udp_bind(&host, 0)?;
+    let bport = tess_net::udp_local_port(b)?;
+    let text = "ping";
+    let bytes = tess_net::string_to_bytes(&text)?;
+    tess_net::udp_send_to(a, &bytes, &host, bport)?;
+    let payload = tess_net::udp_recv_from_timeout(b, 1024, 3000)?;
+    let data = tess_net::payload_bytes(payload)?;
+    tess_net::payload_release(payload)?;
+    print(format("from {}: {}", tess_net::udp_last_from_addr(b)?, tess_net::bytes_to_string(&data)?));
+    tess_net::udp_close(a)?;
+    tess_net::udp_close(b)?;
     return ok(());
 }
 ```
 
-完整示例见 `examples/win/`、`examples/posix/`：
+完整示例见 `examples/win/`、`examples/posix/`（仓库根目录执行）：
 
 ```bash
 tessc run examples/win/tcp_echo_server.tess -- 9000
@@ -100,9 +199,115 @@ tessc run examples/win/tcp_echo_client.tess -- 127.0.0.1 9000 "hello"
 tessc run examples/win/udp_echo.tess
 ```
 
-## API 参考
+## L2 插件扁平导出 API
 
-> 以下签名在 `win.tess` 与 `posix.tess` 中完全一致。`timeout_ms < 0` 表示无限阻塞；`timeout_ms >= 0` 表示毫秒级超时。
+> 所有导出函数在宿主侧均以 `tess_net::<name>(...)` 调用并返回 `Result<T, Error>`（用 `?` 取值）。
+> `timeout_ms < 0` 表示无限阻塞；`timeout_ms >= 0` 表示毫秒级超时。
+> 因 Tess v0.6.2 L2 插件只支持 FFI 安全类型（标量 / `&String` / `&[UInt8]` / 字符串与标量数组 / `Result<标量|String|Unit, Error>`），
+> 套接字以 `Int` 句柄表示，二进制读结果以**载荷句柄**（`Int`）表示。
+> 另：tessc 0.6.2 的 ABI 解析器在 `Result<[T], Error>` 上存在缺陷（数组载荷被折叠为 `[Unit]` 而报 E9002），故二进制读函数改为返回载荷句柄。
+
+### 元数据与平台
+
+| 函数 | 说明 |
+| --- | --- |
+| `package_name() -> String` / `package_version() -> String` / `package_platform() -> String` | 插件包名（`tess.net`）/版本/平台标签（`win-x64` / `posix-x64`） |
+| `current_platform() -> String` | 当前运行平台标签：`windows` / `posix` / `unknown`（依据环境变量 `OS` 判定） |
+| `is_platform_supported() -> Bool` | 当前运行平台是否与插件后端匹配 |
+| `default_backlog() -> Int` / `max_buffer_size() -> Int` | 常量 `128` / `16777216`（16 MiB） |
+
+### 工具与错误判定
+
+| 函数 | 说明 |
+| --- | --- |
+| `string_to_bytes(text: &String) -> [UInt8]` | 字符串按 UTF-8 字节转字节数组 |
+| `bytes_to_string(data: &[UInt8]) -> String` | 字节数组按 UTF-8 解码（非法字节序列替换为 U+FFFD） |
+| `addr_to_string(ip: &String, port: Int) -> String` | 格式化为 `ip:port`（IPv6 自动加方括号） |
+| `is_error_kind(message: &String, kind: &String) -> Bool` | 错误消息是否属于指定类别 |
+| `is_timeout` / `is_connection_refused` / `is_connection_reset` / `is_address_in_use` / `is_host_not_found` / `is_permission_denied` / `is_closed` / `is_would_block` / `is_invalid_argument` | 均签名为 `(message: &String) -> Bool`，判定对应错误类别前缀 |
+
+### 域名解析
+
+| 函数 | 说明 |
+| --- | --- |
+| `resolve(host: &String, port: Int) -> Result<String, Error>` | `getaddrinfo` 解析（IPv4 + IPv6），返回按 `\n` 分隔的 `ip:port` 列表（IPv6 加方括号） |
+| `resolve_count(host: &String, port: Int) -> Result<Int, Error>` | 解析返回的地址条数 |
+
+### 载荷句柄
+
+| 函数 | 说明 |
+| --- | --- |
+| `payload_from_bytes(data: &[UInt8]) -> Result<Int, Error>` | 由字节数组创建载荷句柄 |
+| `payload_len(handle: Int) -> Int` | 载荷字节长度（释放后为 0） |
+| `payload_bytes(handle: Int) -> [UInt8]` | 读取载荷字节副本（释放后为空数组） |
+| `payload_text(handle: Int) -> String` | 读取载荷并按 UTF-8 解码（释放后为空字符串） |
+| `payload_release(handle: Int) -> Unit` | 释放载荷数据缓冲（幂等） |
+
+### TCP 入口
+
+| 函数 | 说明 |
+| --- | --- |
+| `tcp_connect(host: &String, port: Int) -> Result<Int, Error>` | 阻塞建立 TCP 连接，返回连接句柄 |
+| `tcp_connect_timeout(host: &String, port: Int, timeout_ms: Int) -> Result<Int, Error>` | 带连接超时的 TCP 连接（非阻塞 connect + 可写等待 + `SO_ERROR` 检查） |
+| `tcp_listen(host: &String, port: Int) -> Result<Int, Error>` | 监听 TCP 端口（默认 backlog 128，自动开启 `SO_REUSEADDR`）；`host` 为空或 `"0.0.0.0"` 监听全部 IPv4；端口 `0` 随机分配 |
+| `tcp_listen_with_backlog(host: &String, port: Int, backlog: Int) -> Result<Int, Error>` | 指定 backlog 的监听 |
+
+### Listener（监听器句柄）
+
+| 函数 | 说明 |
+| --- | --- |
+| `listener_local_addr(handle: Int) -> Result<String, Error>` | 实际监听地址（`ip:port`，端口 0 时为系统分配端口） |
+| `listener_local_port(handle: Int) -> Result<Int, Error>` | 实际监听端口 |
+| `listener_is_closed(handle: Int) -> Bool` | 是否已关闭 |
+| `listener_set_nonblocking(handle: Int, enabled: Bool) -> Result<Unit, Error>` | 设置非阻塞模式 |
+| `listener_accept(handle: Int) -> Result<Int, Error>` | 阻塞接受连接，返回连接句柄 |
+| `listener_accept_timeout(handle: Int, timeout_ms: Int) -> Result<Int, Error>` | 带超时接受连接，返回连接句柄 |
+| `listener_close(handle: Int) -> Unit` | 关闭监听器（幂等） |
+
+### Stream（连接句柄）
+
+| 函数 | 说明 |
+| --- | --- |
+| `stream_local_addr` / `stream_peer_addr(handle: Int) -> Result<String, Error>` | 本地 / 对端地址（`ip:port`） |
+| `stream_local_port` / `stream_peer_port(handle: Int) -> Result<Int, Error>` | 本地 / 对端端口 |
+| `stream_is_closed(handle: Int) -> Bool` | 是否已关闭 |
+| `stream_read(handle: Int, max_len: Int) -> Result<Int, Error>` | 阻塞读取最多 `max_len` 字节，返回载荷句柄（空载荷表示对端有序关闭） |
+| `stream_read_timeout(handle: Int, max_len: Int, timeout_ms: Int) -> Result<Int, Error>` | 带超时读取，返回载荷句柄 |
+| `stream_read_exact(handle: Int, len: Int) -> Result<Int, Error>` | 阻塞读取恰好 `len` 字节，返回载荷句柄（对端提前关闭返回 `closed:` 错误） |
+| `stream_read_exact_timeout(handle: Int, len: Int, timeout_ms: Int) -> Result<Int, Error>` | 带整体超时读取恰好 `len` 字节，返回载荷句柄 |
+| `stream_read_text(handle: Int, max_len: Int) -> Result<String, Error>` / `stream_read_text_timeout(handle: Int, max_len: Int, timeout_ms: Int) -> Result<String, Error>` | 读取并按 UTF-8 解码为字符串 |
+| `stream_write(handle: Int, data: &[UInt8]) -> Result<Int, Error>` | 阻塞发送一次，返回实际发送字节数 |
+| `stream_write_timeout(handle: Int, data: &[UInt8], timeout_ms: Int) -> Result<Int, Error>` | 带超时发送一次 |
+| `stream_write_all(handle: Int, data: &[UInt8]) -> Result<Unit, Error>` | 阻塞发送全部字节 |
+| `stream_write_all_timeout(handle: Int, data: &[UInt8], timeout_ms: Int) -> Result<Unit, Error>` | 带整体超时发送全部字节 |
+| `stream_write_text(handle: Int, text: &String) -> Result<Int, Error>` | 发送字符串（UTF-8） |
+| `stream_write_all_text(handle: Int, text: &String) -> Result<Unit, Error>` | 发送全部字符串（UTF-8） |
+| `stream_shutdown(handle: Int, mode: Int) -> Result<Unit, Error>` | 半关闭：`0` = Read、`1` = Write、`2` = Both |
+| `stream_set_nodelay` / `stream_set_keepalive` / `stream_set_nonblocking(handle: Int, enabled: Bool) -> Result<Unit, Error>` | 设置 `TCP_NODELAY` / `SO_KEEPALIVE` / 非阻塞模式 |
+| `stream_close(handle: Int) -> Unit` | 关闭连接（幂等） |
+
+### UDP（套接字句柄）
+
+| 函数 | 说明 |
+| --- | --- |
+| `udp_bind(host: &String, port: Int) -> Result<Int, Error>` | 绑定 UDP 端口（`host` 为空或 `"0.0.0.0"` 绑定全部 IPv4 接口；端口 `0` 随机分配） |
+| `udp_connect(host: &String, port: Int) -> Result<Int, Error>` | 创建已连接远端的 UDP 套接字 |
+| `udp_local_addr(handle: Int) -> Result<String, Error>` / `udp_local_port(handle: Int) -> Result<Int, Error>` | 本地绑定地址 / 端口 |
+| `udp_is_closed(handle: Int) -> Bool` | 是否已关闭 |
+| `udp_send_to(handle: Int, data: &[UInt8], host: &String, port: Int) -> Result<Int, Error>` | 发送数据报到目标地址（每次调用解析目标） |
+| `udp_send_to_timeout(handle: Int, data: &[UInt8], host: &String, port: Int, timeout_ms: Int) -> Result<Int, Error>` | 带超时发送数据报 |
+| `udp_recv_from(handle: Int, max_len: Int) -> Result<Int, Error>` | 阻塞接收数据报，返回载荷句柄并记录来源 |
+| `udp_recv_from_timeout(handle: Int, max_len: Int, timeout_ms: Int) -> Result<Int, Error>` | 带超时接收数据报，返回载荷句柄并记录来源 |
+| `udp_last_from_ip(handle: Int) -> String` / `udp_last_from_port(handle: Int) -> Int` / `udp_last_from_addr(handle: Int) -> String` | 上次 `udp_recv_from*` 的来源 IP / 端口 / `ip:port`（无记录为空 / 0） |
+| `udp_connect_peer(handle: Int, host: &String, port: Int) -> Result<Unit, Error>` | 将套接字连接到固定远端 |
+| `udp_send(handle: Int, data: &[UInt8]) -> Result<Int, Error>` / `udp_send_timeout(handle: Int, data: &[UInt8], timeout_ms: Int) -> Result<Int, Error>` | 在已连接套接字上发送 |
+| `udp_recv(handle: Int, max_len: Int) -> Result<Int, Error>` / `udp_recv_timeout(handle: Int, max_len: Int, timeout_ms: Int) -> Result<Int, Error>` | 在已连接套接字上接收，返回载荷句柄 |
+| `udp_set_broadcast` / `udp_set_reuse_addr` / `udp_set_nonblocking(handle: Int, enabled: Bool) -> Result<Unit, Error>` | 设置 `SO_BROADCAST` / `SO_REUSEADDR` / 非阻塞模式 |
+| `udp_close(handle: Int) -> Unit` | 关闭套接字（幂等） |
+
+## 源码 API 参考（`lib/net/net.tess` / 后端直接 import）
+
+> 以下签名在 `win.tess` 与 `posix.tess` 中完全一致，与上节扁平导出 API 一一对应：`SocketAddr`/`Datagram`/枚举与 Struct 方法仅在源码导入时可用。
 
 ### 类型
 
@@ -117,72 +322,14 @@ tessc run examples/win/udp_echo.tess
 
 常量：`DEFAULT_BACKLOG = 128`、`MAX_BUFFER_SIZE = 16777216`（16 MiB）。
 
-### 顶层函数
+### 顶层函数与方法
 
-| 函数 | 说明 |
-| --- | --- |
-| `resolve(host: String, port: Int) -> Result<[SocketAddr], Error>` | `getaddrinfo` 解析主机名/数字地址（IPv4 + IPv6） |
-| `tcp_connect(host: String, port: Int) -> Result<TcpStream, Error>` | 阻塞建立 TCP 连接 |
-| `tcp_connect_timeout(host: String, port: Int, timeout_ms: Int) -> Result<TcpStream, Error>` | 带连接超时的 TCP 连接（非阻塞 connect + 可写等待 + `SO_ERROR` 检查） |
-| `tcp_listen(host: String, port: Int) -> Result<TcpListener, Error>` | 监听 TCP 端口（默认 backlog 128，自动开启 `SO_REUSEADDR`）。`host` 为空或 `"0.0.0.0"` 时监听全部 IPv4 地址；端口 `0` 为随机分配 |
-| `tcp_listen_with_backlog(host: String, port: Int, backlog: Int) -> Result<TcpListener, Error>` | 指定 backlog 的监听 |
-| `udp_bind(host: String, port: Int) -> Result<UdpSocket, Error>` | 绑定 UDP 端口（`host` 为空或 `"0.0.0.0"` 绑定全部 IPv4 接口；端口 `0` 随机分配） |
-| `udp_connect(host: String, port: Int) -> Result<UdpSocket, Error>` | 创建已连接远端的 UDP 套接字 |
-| `addr_to_string(addr: SocketAddr) -> String` | 格式化为 `ip:port`（IPv6 自动加方括号） |
-| `string_to_bytes(text: String) -> [UInt8]` | 字符串按 UTF-8 字节转字节数组 |
-| `bytes_to_string(bytes: [UInt8]) -> String` | 字节数组按 UTF-8 解码（非法字节序列替换为 U+FFFD） |
+- 顶层：`resolve`、`tcp_connect`、`tcp_connect_timeout`、`tcp_listen`、`tcp_listen_with_backlog`、`udp_bind`、`udp_connect`、`addr_to_string`、`string_to_bytes`、`bytes_to_string`、`current_platform`、`is_platform_supported`，签名与上节扁平 API 一致（无句柄/载荷句柄转换）。
+- `TcpListener`：`local_addr()`、`is_closed()`、`set_nonblocking(enabled)`、`accept()`、`accept_timeout(timeout_ms)`、`close()`（需 `var` 绑定）。
+- `TcpStream`：`local_addr()`、`peer_addr()`、`is_closed()`、`read(max_len)`、`read_timeout(max_len, timeout_ms)`、`read_exact(len)`、`read_exact_timeout(len, timeout_ms)`、`write(data)`、`write_timeout(data, timeout_ms)`、`write_all(data)`、`write_all_timeout(data, timeout_ms)`、`write_text(text)`、`write_all_text(text)`、`read_text(max_len)`、`read_text_timeout(max_len, timeout_ms)`、`shutdown(mode)`、`set_nodelay(enabled)`、`set_keepalive(enabled)`、`set_nonblocking(enabled)`、`close()`。
+- `UdpSocket`：`local_addr()`、`is_closed()`、`send_to(data, host, port)`、`send_to_timeout(...)`、`recv_from(max_len)`、`recv_from_timeout(max_len, timeout_ms)`、`connect(host, port)`、`send(data)`、`send_timeout(data, timeout_ms)`、`recv(max_len)`、`recv_timeout(max_len, timeout_ms)`、`set_broadcast(enabled)`、`set_reuse_addr(enabled)`、`set_nonblocking(enabled)`、`close()`。
 
-### `TcpListener` 方法
-
-| 方法 | 说明 |
-| --- | --- |
-| `local_addr(self: &Self) -> SocketAddr` | 实际监听地址（端口 0 时为系统分配端口） |
-| `is_closed(self: &Self) -> Bool` | 是否已关闭 |
-| `accept(self: &Self) -> Result<TcpStream, Error>` | 阻塞接受连接 |
-| `accept_timeout(self: &Self, timeout_ms: Int) -> Result<TcpStream, Error>` | 带超时接受连接 |
-| `set_nonblocking(self: &Self, enabled: Bool) -> Result<Unit, Error>` | 设置非阻塞模式 |
-| `close(self: &var Self) -> Unit` | 关闭监听器（幂等，需 `var` 绑定） |
-
-### `TcpStream` 方法
-
-| 方法 | 说明 |
-| --- | --- |
-| `local_addr(self: &Self) -> SocketAddr` / `peer_addr(self: &Self) -> SocketAddr` | 本地 / 对端地址 |
-| `is_closed(self: &Self) -> Bool` | 是否已关闭 |
-| `read(self: &Self, max_len: Int) -> Result<[UInt8], Error>` | 阻塞读取最多 `max_len` 字节；返回空数组表示对端有序关闭 |
-| `read_timeout(self: &Self, max_len: Int, timeout_ms: Int) -> Result<[UInt8], Error>` | 带超时读取 |
-| `read_exact(self: &Self, len: Int) -> Result<[UInt8], Error>` | 阻塞读取恰好 `len` 字节（对端提前关闭返回 `closed:` 错误） |
-| `read_exact_timeout(self: &Self, len: Int, timeout_ms: Int) -> Result<[UInt8], Error>` | 带整体超时读取恰好 `len` 字节 |
-| `write(self: &Self, data: [UInt8]) -> Result<Int, Error>` | 阻塞发送一次，返回实际发送字节数 |
-| `write_timeout(self: &Self, data: [UInt8], timeout_ms: Int) -> Result<Int, Error>` | 带超时发送一次 |
-| `write_all(self: &Self, data: [UInt8]) -> Result<Unit, Error>` | 阻塞发送全部字节 |
-| `write_all_timeout(self: &Self, data: [UInt8], timeout_ms: Int) -> Result<Unit, Error>` | 带整体超时发送全部字节 |
-| `write_text(self: &Self, text: String) -> Result<Int, Error>` | 发送字符串（UTF-8） |
-| `write_all_text(self: &Self, text: String) -> Result<Unit, Error>` | 发送全部字符串（UTF-8） |
-| `read_text(self: &Self, max_len: Int) -> Result<String, Error>` / `read_text_timeout(...)` | 读取并按 UTF-8 解码为字符串 |
-| `shutdown(self: &Self, mode: Shutdown) -> Result<Unit, Error>` | 半关闭（Read / Write / Both） |
-| `set_nodelay(self: &Self, enabled: Bool) -> Result<Unit, Error>` | 设置 `TCP_NODELAY` |
-| `set_keepalive(self: &Self, enabled: Bool) -> Result<Unit, Error>` | 设置 `SO_KEEPALIVE` |
-| `set_nonblocking(self: &Self, enabled: Bool) -> Result<Unit, Error>` | 设置非阻塞模式 |
-| `close(self: &var Self) -> Unit` | 关闭连接（幂等，需 `var` 绑定） |
-
-### `UdpSocket` 方法
-
-| 方法 | 说明 |
-| --- | --- |
-| `local_addr(self: &Self) -> SocketAddr` | 本地绑定地址 |
-| `is_closed(self: &Self) -> Bool` | 是否已关闭 |
-| `send_to(self: &Self, data: [UInt8], host: String, port: Int) -> Result<Int, Error>` | 发送数据报到目标地址（每次调用解析目标） |
-| `send_to_timeout(self: &Self, data: [UInt8], host: String, port: Int, timeout_ms: Int) -> Result<Int, Error>` | 带超时发送数据报 |
-| `recv_from(self: &Self, max_len: Int) -> Result<Datagram, Error>` | 阻塞接收并返回来源地址 |
-| `recv_from_timeout(self: &Self, max_len: Int, timeout_ms: Int) -> Result<Datagram, Error>` | 带超时接收并返回来源地址 |
-| `connect(self: &Self, host: String, port: Int) -> Result<Unit, Error>` | 将套接字连接到固定远端 |
-| `send(self: &Self, data: [UInt8]) -> Result<Int, Error>` / `send_timeout(...)` | 在已连接套接字上发送 |
-| `recv(self: &Self, max_len: Int) -> Result<[UInt8], Error>` / `recv_timeout(...)` | 在已连接套接字上接收 |
-| `set_broadcast(self: &Self, enabled: Bool) -> Result<Unit, Error>` | 设置 `SO_BROADCAST` |
-| `set_reuse_addr(self: &Self, enabled: Bool) -> Result<Unit, Error>` | 设置 `SO_REUSEADDR` |
-| `set_nonblocking(self: &Self, enabled: Bool) -> Result<Unit, Error>` | 设置非阻塞模式 |
-| `close(self: &var Self) -> Unit` | 关闭套接字（幂等，需 `var` 绑定） |
+完整测试写法见 `tests/net_win_test.tess`（使用源码 API）。
 
 ## 错误处理
 
@@ -190,36 +337,39 @@ tessc run examples/win/udp_echo.tess
 
 | 类别前缀 | 含义 | 判定函数 |
 | --- | --- | --- |
-| `timeout:` | 操作超时 | `net::is_timeout(msg)` |
-| `connection refused:` | 连接被拒绝 | `net::is_connection_refused(msg)` |
-| `connection reset:` | 连接被重置/中断 | `net::is_connection_reset(msg)` |
-| `address already in use:` | 地址被占用 | `net::is_address_in_use(msg)` |
-| `host not found:` | 域名解析失败 | `net::is_host_not_found(msg)` |
-| `permission denied:` | 权限不足 | `net::is_permission_denied(msg)` |
-| `closed:` | 句柄已关闭或对端有序关闭 | `net::is_closed(msg)` |
-| `would block:` | 非阻塞模式下暂不可用 | `net::is_would_block(msg)` |
-| `invalid argument:` | 参数非法（端口越界、空主机、长度非法等） | `net::is_invalid_argument(msg)` |
-| `network unreachable:` | 网络/主机不可达 | `net::is_error_kind(msg, "network unreachable")` |
-| `temporary failure:` | DNS 临时失败 | `net::is_error_kind(msg, "temporary failure")` |
-| `message too long:` | 数据报过大 | `net::is_error_kind(msg, "message too long")` |
-| `out of memory:` | 原生内存分配失败 | `net::is_error_kind(msg, "out of memory")` |
+| `timeout:` | 操作超时 | `is_timeout(msg)` |
+| `connection refused:` | 连接被拒绝 | `is_connection_refused(msg)` |
+| `connection reset:` | 连接被重置/中断 | `is_connection_reset(msg)` |
+| `address already in use:` | 地址被占用 | `is_address_in_use(msg)` |
+| `host not found:` | 域名解析失败 | `is_host_not_found(msg)` |
+| `permission denied:` | 权限不足 | `is_permission_denied(msg)` |
+| `closed:` | 句柄已关闭或对端有序关闭 | `is_closed(msg)` |
+| `would block:` | 非阻塞模式下暂不可用 | `is_would_block(msg)` |
+| `invalid argument:` | 参数非法（端口越界、空主机、长度非法、非法句柄等） | `is_invalid_argument(msg)` |
+| `network unreachable:` | 网络/主机不可达 | `is_error_kind(msg, "network unreachable")` |
+| `temporary failure:` | DNS 临时失败 | `is_error_kind(msg, "temporary failure")` |
+| `message too long:` | 数据报过大 | `is_error_kind(msg, "message too long")` |
+| `out of memory:` | 原生内存分配失败 | `is_error_kind(msg, "out of memory")` |
+| `unsupported platform:` | 插件后端与当前运行平台不匹配 | `is_error_kind(msg, "unsupported platform")` |
 | `socket error:` | 其他系统错误 | — |
 
 消息尾部保留平台原始错误码（Windows `os=...`，Linux `errno=...` / `eai=...`），便于排查。
 
-示例：
+插件宿主示例：
 
 ```tess
-let r = client.read_timeout(1024, 200);
+let r = tess_net::stream_read_timeout(client, 1024, 200);
 match (r) {
-    case ok(data) => {
-        // 处理数据
+    case ok(payload) => {
+        let data = tess_net::payload_bytes(payload)?;
+        tess_net::payload_release(payload)?;
     }
     case err(e) => {
-        if (net::is_timeout(e.message)) {
+        let msg = e.message;
+        if (tess_net::is_timeout(&msg)?) {
             print("read timed out");
         } else {
-            eprintln(e.message);
+            eprintln(msg);
         }
     }
 }
@@ -227,38 +377,55 @@ match (r) {
 
 ## 使用注意
 
-1. **显式关闭**：Tess 无析构函数，`TcpListener` / `TcpStream` / `UdpSocket` 必须在用完后调用 `close(&var handle)`。
-   `close` 为幂等操作（重复调用安全），且关闭后使用句柄会返回 `closed:` 错误。请声明为 `var` 绑定再调用。
-2. **值语义与句柄**：Tess 结构体赋值/传参按值复制，但底层操作系统句柄是同一整数。请避免复制句柄结构体后分别关闭。
+1. **显式关闭**：Tess 无析构函数，监听器/连接/UDP 句柄必须在用完后调用 `listener_close` / `stream_close` / `udp_close`；
+   载荷句柄必须调用 `payload_release`。关闭与释放均为幂等操作，关闭后继续使用返回 `closed:` 错误（无操作返回空结果）。
+   控制块保留在原生堆上，重复关闭安全。
+2. **值语义与句柄**：注意源码 API 中结构体按值复制但底层操作系统句柄是同一整数；插件 API 中句柄为指向原生控制块的 `Int`，复制后仍指向同一控制块。
 3. **超时语义**：`timeout_ms < 0` 无限阻塞；`>= 0` 使用 `select`（Windows）/ `poll`（Linux）等待；
    `read_exact_timeout` / `write_all_timeout` 按**整体截止时间**计算剩余超时；`timeout_ms == 0` 为立即超时判定。
-4. **字节与文本**：网络数据以 `[UInt8]` 表达，二进制安全；`bytes_to_string` / `read_text` 按 UTF-8 解码，非法序列替换为 U+FFFD。
-   `String` 与字节互转使用 `string_to_bytes` / `bytes_to_string`。
+4. **字节与文本**：网络数据以 `[UInt8]` 表达，二进制安全；`bytes_to_string` / `stream_read_text*` 按 UTF-8 解码，非法序列替换为 U+FFFD。
 5. **单线程模型**：Tess 当前为单线程，库接口均为同步阻塞式；示例与测试利用 TCP listen backlog 在单线程内完成回环连接。
 6. **地址选择**：`tcp_connect` / `tcp_listen` / `udp_*` 优先使用 IPv4 地址，失败时回退 IPv6；
    监听通配地址请使用 `""` 或 `"0.0.0.0"`（IPv4）；IPv6 通配请用 `"::"`。
 7. **长度上限**：收发缓冲区单次上限 `MAX_BUFFER_SIZE = 16 MiB`，超出返回 `invalid argument:`。
 8. **POSIX 说明**：Linux 后端使用 `poll` 实现等待，发送带 `MSG_NOSIGNAL` 避免写入已关闭连接触发 `SIGPIPE`；
    结构布局按 Linux x86-64 glibc（`addrinfo` 的 `ai_addr` 偏移 24、`AF_INET6=10` 等）。仅支持 Linux x86-64 宿主。
+9. **插件包与运行平台**：插件包内含宿主平台对应的后端源码；运行期 `OS` 环境变量与包后端不匹配时，
+   创建类入口（`resolve*` / `tcp_connect*` / `tcp_listen*` / `udp_bind` / `udp_connect` 及所有句柄操作）返回
+   `unsupported platform:` 错误。跨平台发布请在对应平台上运行 `deploy/build.ps1` 重新生成插件包（`-Version` 可覆盖版本号）。
+10. **Tess 0.6.2 插件限制**：
+    - 插件导出不支持 Struct/枚举返回值与 StructRef 参数，故使用 `Int` 句柄/载荷句柄；
+    - `Result<[T], Error>` 签名会触发编译器 E9002 缺陷，二进制读数据通过载荷句柄返回；
+    - `tessc test` 命令暂不加载宿主插件清单，插件校验程序需用 `tessc run` 运行；
+    - Windows 宿主 `tessc build --lib` 无法为含 `ws2_32.dll` 导入的插件链接动态库，dynamic 模式需在 Linux 宿主或后续 tessc 版本验证；
+    - tessc 0.6.2 的 `tessc build --lib` 尚不解析根模块 `import`（多文件根报 E3001），ABI 自动刷新与 cdylib 构建等待 tessc 升级，
+      当前使用 `deploy/tess.net.tessabi.json` 种子，static 插件宿主可正常编译运行。
 
 ## 开发与验证
 
 ```bash
-# Windows 本机全量验证
-tessc check lib/net/win.tess
-tessc check tests/net_win_test.tess
-tessc fmt --check lib tests examples
+# 打包生成 L2 插件包（packages/、根 tess.toml、deploy/output/tess.net-<version>-<platform>/）
+powershell -File deploy/build.ps1
+
+# 格式与静态检查（仓库根目录）
+tessc fmt --check lib tests examples deploy/plugin_exports.tess
+tessc check lib tests examples packages/tess.net.tess
+
+# 源码 API 测试
 tessc test tests/net_win_test.tess
 
-# 示例端到端
+# L2 插件导出层冒烟校验（元数据/工具/解析/TCP 回环/UDP 回环）
+tessc run tests/net_plugin_smoke.tess
+
+# 示例端到端（仓库根目录）
 tessc run examples/win/tcp_echo_server.tess -- 9000
 tessc run examples/win/tcp_echo_client.tess -- 127.0.0.1 9000 "hello"
 tessc run examples/win/udp_echo.tess
 
-# Linux x86-64 宿主（需在 Linux 上执行）
+# Linux x86-64 宿主（需在 Linux 上执行；pwsh deploy/build.ps1 可生成 posix 插件包）
 tessc check lib/net/posix.tess
 tessc test tests/net_posix_test.tess
 tessc run examples/posix/udp_echo.tess
 ```
 
-参考文档：`X:\Project.Github\delly-net\Tess\doc\开发手册\Tess开发手册-v0.6.2.md`（v0.6.2）。
+参考文档：`X:\Project.Github\delly-net\Tess\doc\开发手册\Tess开发手册-v0.6.2.md`（v0.6.2，第 12.2 章 L2 插件）。

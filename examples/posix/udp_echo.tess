@@ -1,23 +1,34 @@
-// UDP 收发回环示例（Linux POSIX 后端，单进程运行）
-// 运行：tessc run examples/win/udp_echo.tess
+// UDP 收发回环示例（Linux POSIX L2 插件宿主，单进程运行）
+// 运行（仓库根目录）：tessc run examples/posix/udp_echo.tess
 
-import "../../lib/net/posix.tess" as net;
+import plugin::tess_net;
 
 fn main() -> Result<Unit, Error> {
-    var a = net::udp_bind("127.0.0.1", 0)?;
-    var b = net::udp_bind("127.0.0.1", 0)?;
-    let aport = a.local_addr().port;
-    let bport = b.local_addr().port;
+    let host = "127.0.0.1";
+    let a = tess_net::udp_bind(&host, 0)?;
+    let b = tess_net::udp_bind(&host, 0)?;
+    let aport = tess_net::udp_local_port(a)?;
+    let bport = tess_net::udp_local_port(b)?;
     print(format("udp a={} b={}", aport, bport));
-    let sent = a.send_to(net::string_to_bytes("hello udp"), "127.0.0.1", bport)?;
+    let text = "hello udp";
+    let payload = tess_net::string_to_bytes(&text)?;
+    let sent = tess_net::udp_send_to(a, &payload, &host, bport)?;
     print(format("sent {} bytes", sent));
-    let dgram = b.recv_from_timeout(1024, 3000)?;
-    print(format("received '{}' from {}", net::bytes_to_string(dgram.data), net::addr_to_string(dgram.from)));
-    let back = b.send_to(dgram.data, dgram.from.ip, dgram.from.port)?;
+    let dgram = tess_net::udp_recv_from_timeout(b, 1024, 3000)?;
+    let data = tess_net::payload_bytes(dgram)?;
+    tess_net::payload_release(dgram)?;
+    let from_ip = tess_net::udp_last_from_ip(b)?;
+    let from_port = tess_net::udp_last_from_port(b)?;
+    let from_addr = tess_net::udp_last_from_addr(b)?;
+    print(format("received '{}' from {}", tess_net::bytes_to_string(&data)?, from_addr));
+    let back = tess_net::udp_send_to(b, &data, &from_ip, from_port)?;
     print(format("echoed {} bytes", back));
-    let reply = a.recv_from_timeout(1024, 3000)?;
-    print(format("a received '{}' from {}", net::bytes_to_string(reply.data), net::addr_to_string(reply.from)));
-    a.close();
-    b.close();
+    let reply = tess_net::udp_recv_from_timeout(a, 1024, 3000)?;
+    let reply_data = tess_net::payload_bytes(reply)?;
+    tess_net::payload_release(reply)?;
+    let reply_from = tess_net::udp_last_from_addr(a)?;
+    print(format("a received '{}' from {}", tess_net::bytes_to_string(&reply_data)?, reply_from));
+    tess_net::udp_close(a)?;
+    tess_net::udp_close(b)?;
     return ok(());
 }

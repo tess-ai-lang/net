@@ -1,0 +1,343 @@
+// Tess.Net — 源码统一入口模块（面向对象 API，供源码导入与测试使用）
+//
+// 用法：import "lib/net/net.tess" as net;
+// 说明：正式消费方式为 deploy/build.ps1 生成的 L2 插件包：
+//   宿主在 tess.toml 声明 [plugins.tess_net]（abi + source）后，源码写
+//   `import plugin::tess_net;`，调用扁平导出 API（Int 句柄 + 载荷句柄）。
+// 设计：对外暴露与平台后端完全一致的公开 API；底层后端在打包时按宿主平台组装
+// （Windows 为 win.tess，Linux 为 posix.tess），入口内部在运行期通过环境变量判定
+// 平台类型，与当前后端不匹配时返回 `unsupported platform:` 错误。
+// 说明：Tess 无编译期条件分支且 extern 静态绑定，同一编译单元无法同时链接双后端，
+// 因此当前源文件以 win.tess 作为后端；其它平台由 deploy/build.ps1 组装对应平台插件包。
+
+import "win.tess" as backend;
+
+// ---- 常量 ----
+
+/// 默认监听 backlog。
+pub const DEFAULT_BACKLOG: Int = backend::DEFAULT_BACKLOG;
+
+/// 单次收发缓冲区上限（16 MiB）。
+pub const MAX_BUFFER_SIZE: Int = backend::MAX_BUFFER_SIZE;
+
+// ---- 公共类型 ----
+
+/// 网络地址（IP 文本 + 端口）。
+pub type SocketAddr = backend::SocketAddr;
+
+/// 一次 UDP 接收的数据报及来源地址。
+pub type Datagram = backend::Datagram;
+
+/// UDP 套接字（方法直接复用平台后端）。
+pub type UdpSocket = backend::UdpSocket;
+
+/// TCP 半关闭方向。
+pub enum Shutdown {
+    Read,
+    Write,
+    Both,
+}
+
+/// TCP 监听器（由 tcp_listen 创建；显式 close 释放）。
+pub struct TcpListener {
+    var inner: backend::TcpListener,
+}
+
+/// TCP 连接（由 tcp_connect / accept 创建；显式 close 释放）。
+pub struct TcpStream {
+    var inner: backend::TcpStream,
+}
+
+fn to_backend_shutdown(mode: Shutdown) -> backend::Shutdown {
+    match (mode) {
+        case Read => {
+            return backend::Shutdown::Read;
+        }
+        case Write => {
+            return backend::Shutdown::Write;
+        }
+        case Both => {
+            return backend::Shutdown::Both;
+        }
+    }
+}
+
+fn map_stream(r: Result<backend::TcpStream, Error>) -> Result<TcpStream, Error> {
+    match (r) {
+        case ok(stream) => {
+            return ok(TcpStream {
+                inner: stream
+            });
+        }
+        case err(e) => {
+            return err(e);
+        }
+    }
+}
+
+fn map_listener(r: Result<backend::TcpListener, Error>) -> Result<TcpListener, Error> {
+    match (r) {
+        case ok(listener) => {
+            return ok(TcpListener {
+                inner: listener
+            });
+        }
+        case err(e) => {
+            return err(e);
+        }
+    }
+}
+
+// ---- 运行期平台判定 ----
+
+/// 当前运行平台标签（`windows` / `posix` / `unknown`）。
+pub fn current_platform() -> String {
+    return backend::current_platform();
+}
+
+/// 当前运行平台是否受当前组件包后端支持。
+pub fn is_platform_supported() -> Bool {
+    return backend::is_platform_supported();
+}
+
+// ---- 顶层函数 ----
+
+/// 将地址格式化为 ip:port（IPv6 自动加方括号）。
+pub fn addr_to_string(addr: SocketAddr) -> String {
+    return backend::addr_to_string(addr);
+}
+
+/// 通过 getaddrinfo 解析主机名/数字地址（IPv4 与 IPv6），返回全部地址。
+pub fn resolve(host: String, port: Int) -> Result<[SocketAddr], Error> {
+    return backend::resolve(host, port);
+}
+
+/// 建立 TCP 连接（阻塞，无超时）。
+pub fn tcp_connect(host: String, port: Int) -> Result<TcpStream, Error> {
+    return map_stream(backend::tcp_connect(host, port));
+}
+
+/// 建立 TCP 连接；timeout_ms < 0 表示无限阻塞，0 表示立即超时检查。
+pub fn tcp_connect_timeout(host: String, port: Int, timeout_ms: Int) -> Result<TcpStream, Error> {
+    return map_stream(backend::tcp_connect_timeout(host, port, timeout_ms));
+}
+
+/// 监听 TCP 端口（默认 backlog 128）。host 为空或 "0.0.0.0" 时监听全部 IPv4 地址。
+pub fn tcp_listen(host: String, port: Int) -> Result<TcpListener, Error> {
+    return map_listener(backend::tcp_listen(host, port));
+}
+
+/// 监听 TCP 端口并指定 listen backlog。
+pub fn tcp_listen_with_backlog(host: String, port: Int, backlog: Int,) -> Result<TcpListener, Error> {
+    return map_listener(backend::tcp_listen_with_backlog(host, port, backlog));
+}
+
+/// 绑定 UDP 端口。host 为空或 "0.0.0.0" 时绑定全部 IPv4 接口；端口 0 表示随机分配。
+pub fn udp_bind(host: String, port: Int) -> Result<UdpSocket, Error> {
+    return backend::udp_bind(host, port);
+}
+
+/// 创建已连接远端地址的 UDP 套接字（可调用 send/recv）。
+pub fn udp_connect(host: String, port: Int) -> Result<UdpSocket, Error> {
+    return backend::udp_connect(host, port);
+}
+
+/// 将 Tess 字符串按其 UTF-8 字节展开为字节数组。
+pub fn string_to_bytes(text: String) -> [UInt8] {
+    return backend::string_to_bytes(text);
+}
+
+/// 将字节数组按 UTF-8 解码为字符串；非法字节序列替换为 U+FFFD。
+pub fn bytes_to_string(bytes: [UInt8]) -> String {
+    return backend::bytes_to_string(bytes);
+}
+
+/// 判断错误消息是否属于指定类别（与 `Error.message` 的前缀匹配）。
+pub fn is_error_kind(message: String, kind: String) -> Bool {
+    return backend::is_error_kind(message, kind);
+}
+
+/// 是否为超时错误。
+pub fn is_timeout(message: String) -> Bool {
+    return backend::is_timeout(message);
+}
+
+/// 是否为连接被拒绝。
+pub fn is_connection_refused(message: String) -> Bool {
+    return backend::is_connection_refused(message);
+}
+
+/// 是否为连接被对端重置/中断。
+pub fn is_connection_reset(message: String) -> Bool {
+    return backend::is_connection_reset(message);
+}
+
+/// 是否为地址已被占用。
+pub fn is_address_in_use(message: String) -> Bool {
+    return backend::is_address_in_use(message);
+}
+
+/// 是否为主机名解析失败。
+pub fn is_host_not_found(message: String) -> Bool {
+    return backend::is_host_not_found(message);
+}
+
+/// 是否为权限不足。
+pub fn is_permission_denied(message: String) -> Bool {
+    return backend::is_permission_denied(message);
+}
+
+/// 是否为连接/句柄已关闭。
+pub fn is_closed(message: String) -> Bool {
+    return backend::is_closed(message);
+}
+
+/// 是否为非阻塞模式下暂时无数据/暂不可写。
+pub fn is_would_block(message: String) -> Bool {
+    return backend::is_would_block(message);
+}
+
+/// 是否为参数非法。
+pub fn is_invalid_argument(message: String) -> Bool {
+    return backend::is_invalid_argument(message);
+}
+
+// ---- 方法：TcpListener ----
+
+impl TcpListener {
+    /// 监听地址（实际绑定地址，端口 0 时为系统分配端口）。
+    pub fn local_addr(self: &Self) -> SocketAddr {
+        return self.inner.local_addr();
+    }
+
+    /// 是否已关闭。
+    pub fn is_closed(self: &Self) -> Bool {
+        return self.inner.is_closed();
+    }
+
+    /// 设置非阻塞模式（影响 accept）。
+    pub fn set_nonblocking(self: &Self, enabled: Bool) -> Result<Unit, Error> {
+        return self.inner.set_nonblocking(enabled);
+    }
+
+    /// 阻塞等待并接受一个连接。
+    pub fn accept(self: &Self) -> Result<TcpStream, Error> {
+        return map_stream(self.inner.accept());
+    }
+
+    /// 带超时接受连接；timeout_ms < 0 表示无限阻塞。
+    pub fn accept_timeout(self: &Self, timeout_ms: Int) -> Result<TcpStream, Error> {
+        return map_stream(self.inner.accept_timeout(timeout_ms));
+    }
+
+    /// 关闭监听器（幂等）。
+    pub fn close(self: &var Self) -> Unit {
+        self.inner.close();
+        return;
+    }
+}
+
+// ---- 方法：TcpStream ----
+
+impl TcpStream {
+    /// 本地地址。
+    pub fn local_addr(self: &Self) -> SocketAddr {
+        return self.inner.local_addr();
+    }
+
+    /// 对端地址。
+    pub fn peer_addr(self: &Self) -> SocketAddr {
+        return self.inner.peer_addr();
+    }
+
+    /// 是否已关闭。
+    pub fn is_closed(self: &Self) -> Bool {
+        return self.inner.is_closed();
+    }
+
+    /// 阻塞读取最多 max_len 字节；返回空数组表示对端有序关闭。
+    pub fn read(self: &Self, max_len: Int) -> Result<[UInt8], Error> {
+        return self.inner.read(max_len);
+    }
+
+    /// 带超时读取最多 max_len 字节。
+    pub fn read_timeout(self: &Self, max_len: Int, timeout_ms: Int) -> Result<[UInt8], Error> {
+        return self.inner.read_timeout(max_len, timeout_ms);
+    }
+
+    /// 阻塞读取恰好 len 字节（对端提前关闭返回 `closed:` 错误）。
+    pub fn read_exact(self: &Self, len: Int) -> Result<[UInt8], Error> {
+        return self.inner.read_exact(len);
+    }
+
+    /// 带整体超时读取恰好 len 字节。
+    pub fn read_exact_timeout(self: &Self, len: Int, timeout_ms: Int) -> Result<[UInt8], Error> {
+        return self.inner.read_exact_timeout(len, timeout_ms);
+    }
+
+    /// 阻塞发送一次，返回实际发送字节数。
+    pub fn write(self: &Self, data: [UInt8]) -> Result<Int, Error> {
+        return self.inner.write(data);
+    }
+
+    /// 带超时发送一次，返回实际发送字节数。
+    pub fn write_timeout(self: &Self, data: [UInt8], timeout_ms: Int) -> Result<Int, Error> {
+        return self.inner.write_timeout(data, timeout_ms);
+    }
+
+    /// 阻塞发送全部字节。
+    pub fn write_all(self: &Self, data: [UInt8]) -> Result<Unit, Error> {
+        return self.inner.write_all(data);
+    }
+
+    /// 带整体超时发送全部字节。
+    pub fn write_all_timeout(self: &Self, data: [UInt8], timeout_ms: Int) -> Result<Unit, Error> {
+        return self.inner.write_all_timeout(data, timeout_ms);
+    }
+
+    /// 发送字符串（UTF-8），返回发送字节数。
+    pub fn write_text(self: &Self, text: String) -> Result<Int, Error> {
+        return self.inner.write_text(text);
+    }
+
+    /// 发送全部字符串（UTF-8）。
+    pub fn write_all_text(self: &Self, text: String) -> Result<Unit, Error> {
+        return self.inner.write_all_text(text);
+    }
+
+    /// 读取并按 UTF-8 解码为字符串。
+    pub fn read_text(self: &Self, max_len: Int) -> Result<String, Error> {
+        return self.inner.read_text(max_len);
+    }
+
+    /// 带超时读取并按 UTF-8 解码为字符串。
+    pub fn read_text_timeout(self: &Self, max_len: Int, timeout_ms: Int) -> Result<String, Error> {
+        return self.inner.read_text_timeout(max_len, timeout_ms);
+    }
+
+    /// 半关闭（Read / Write / Both）。
+    pub fn shutdown(self: &Self, mode: Shutdown) -> Result<Unit, Error> {
+        return self.inner.shutdown(to_backend_shutdown(mode));
+    }
+
+    /// 设置 `TCP_NODELAY`。
+    pub fn set_nodelay(self: &Self, enabled: Bool) -> Result<Unit, Error> {
+        return self.inner.set_nodelay(enabled);
+    }
+
+    /// 设置 `SO_KEEPALIVE`。
+    pub fn set_keepalive(self: &Self, enabled: Bool) -> Result<Unit, Error> {
+        return self.inner.set_keepalive(enabled);
+    }
+
+    /// 设置非阻塞模式。
+    pub fn set_nonblocking(self: &Self, enabled: Bool) -> Result<Unit, Error> {
+        return self.inner.set_nonblocking(enabled);
+    }
+
+    /// 关闭连接（幂等）。
+    pub fn close(self: &var Self) -> Unit {
+        self.inner.close();
+        return;
+    }
+}

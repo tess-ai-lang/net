@@ -133,21 +133,21 @@ pub enum Shutdown {
 
 /// TCP 监听器（由 tcp_listen 创建；显式 close 释放）。
 pub struct TcpListener {
-    var handle: Int,
-    local: SocketAddr,
+    pub var handle: Int,
+    pub local: SocketAddr,
 }
 
 /// TCP 连接（由 tcp_connect / accept 创建；显式 close 释放）。
 pub struct TcpStream {
-    var handle: Int,
-    local: SocketAddr,
-    peer: SocketAddr,
+    pub var handle: Int,
+    pub local: SocketAddr,
+    pub peer: SocketAddr,
 }
 
 /// UDP 套接字（由 udp_bind / udp_connect 创建；显式 close 释放）。
 pub struct UdpSocket {
-    var handle: Int,
-    local: SocketAddr,
+    pub var handle: Int,
+    pub local: SocketAddr,
 }
 
 /// 将地址格式化为 ip:port（IPv6 自动加方括号）。
@@ -172,7 +172,7 @@ fn invalid_argument_message(detail: String) -> String {
     return common::error_message("invalid argument", detail);
 }
 
-fn alloc_zero(size: Int) -> Int {
+pub fn alloc_zero(size: Int) -> Int {
     var ptr: Int = 0;
     unsafe {
         ptr = malloc(size);
@@ -185,7 +185,7 @@ fn alloc_zero(size: Int) -> Int {
     return ptr;
 }
 
-fn free_mem(ptr: Int) -> Unit {
+pub fn free_mem(ptr: Int) -> Unit {
     if (ptr == 0) {
         return;
     }
@@ -546,11 +546,11 @@ fn socket_addr_of(sock: Int, peer: Bool) -> Result<SocketAddr, Error> {
     });
 }
 
-fn socket_local_addr(sock: Int) -> Result<SocketAddr, Error> {
+pub fn socket_local_addr(sock: Int) -> Result<SocketAddr, Error> {
     return socket_addr_of(sock, false);
 }
 
-fn socket_peer_addr(sock: Int) -> Result<SocketAddr, Error> {
+pub fn socket_peer_addr(sock: Int) -> Result<SocketAddr, Error> {
     return socket_addr_of(sock, true);
 }
 
@@ -798,10 +798,31 @@ fn recv_datagram_impl(sock: Int, max_len: Int, timeout_ms: Int, want_from: Bool,
     });
 }
 
+// ---- 运行期平台判定 ----
+
+/// 当前运行平台标签（`windows` / `posix` / `unknown`）。
+pub fn current_platform() -> String {
+    return common::detect_platform();
+}
+
+/// 当前运行平台是否受本后端支持。
+pub fn is_platform_supported() -> Bool {
+    return common::detect_platform() == "posix";
+}
+
+fn ensure_platform() -> Result<Unit, Error> {
+    let os_name = common::detect_platform();
+    if (os_name != "posix") {
+        return err(Error::new(common::error_message("unsupported platform", format("POSIX backend requires posix, detected {}", os_name))));
+    }
+    return ok(());
+}
+
 // ---- 公开：域名解析 ----
 
 /// 通过 getaddrinfo 解析主机名/数字地址（IPv4 与 IPv6），返回全部地址。
 pub fn resolve(host: String, port: Int) -> Result<[SocketAddr], Error> {
+    ensure_platform()?;
     if (host.len() == 0) {
         return err(Error::new(invalid_argument_message("host must not be empty")));
     }
@@ -844,6 +865,7 @@ pub fn tcp_connect(host: String, port: Int) -> Result<TcpStream, Error> {
 
 /// 建立 TCP 连接；timeout_ms < 0 表示无限阻塞，0 表示立即超时检查。
 pub fn tcp_connect_timeout(host: String, port: Int, timeout_ms: Int) -> Result<TcpStream, Error> {
+    ensure_platform()?;
     if (host.len() == 0) {
         return err(Error::new(invalid_argument_message("host must not be empty")));
     }
@@ -946,6 +968,7 @@ pub fn tcp_listen(host: String, port: Int) -> Result<TcpListener, Error> {
 
 /// 监听 TCP 端口并指定 listen backlog。
 pub fn tcp_listen_with_backlog(host: String, port: Int, backlog: Int,) -> Result<TcpListener, Error> {
+    ensure_platform()?;
     if (port < 0 || port > 65535) {
         return err(Error::new(invalid_argument_message("port must be in 0..65535")));
     }
@@ -1061,6 +1084,7 @@ pub fn tcp_listen_with_backlog(host: String, port: Int, backlog: Int,) -> Result
 
 /// 绑定 UDP 端口。host 为空或 "0.0.0.0" 时绑定全部 IPv4 接口；端口 0 表示随机分配。
 pub fn udp_bind(host: String, port: Int) -> Result<UdpSocket, Error> {
+    ensure_platform()?;
     if (port < 0 || port > 65535) {
         return err(Error::new(invalid_argument_message("port must be in 0..65535")));
     }
@@ -1154,6 +1178,7 @@ pub fn udp_bind(host: String, port: Int) -> Result<UdpSocket, Error> {
 
 /// 创建已连接远端地址的 UDP 套接字（可调用 send/recv）。
 pub fn udp_connect(host: String, port: Int) -> Result<UdpSocket, Error> {
+    ensure_platform()?;
     if (host.len() == 0) {
         return err(Error::new(invalid_argument_message("host must not be empty")));
     }
