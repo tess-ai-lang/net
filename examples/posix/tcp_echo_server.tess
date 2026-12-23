@@ -6,7 +6,7 @@ import "../../lib/net/posix.tess" as net;
 
 fn handle_client(stream_in: net::TcpStream) -> Result<Unit, Error> {
     var stream = stream_in;
-    print(format("accepted {}", net::addr_to_string(stream.peer_addr())));
+    print(format("accepted {}\n", net::addr_to_string(stream.peer_addr())));
     var open = true;
     while (open) {
         let r = stream.read_timeout(4096, 30000);
@@ -15,6 +15,7 @@ fn handle_client(stream_in: net::TcpStream) -> Result<Unit, Error> {
                 if (data.len() == 0) {
                     open = false;
                 } else {
+                    print(format("received: {}\n", net::bytes_to_string(data)));
                     let wr = stream.write_all(data);
                     match (wr) {
                         case ok(_) => {}
@@ -32,7 +33,7 @@ fn handle_client(stream_in: net::TcpStream) -> Result<Unit, Error> {
         }
     }
     stream.close();
-    print("client closed");
+    print("client closed\n");
     return ok(());
 }
 
@@ -53,7 +54,7 @@ fn main() -> Result<Unit, Error> {
         }
     }
     var listener = net::tcp_listen("127.0.0.1", port)?;
-    print(format("listening on {}", net::addr_to_string(listener.local_addr())));
+    print(format("listening on {}\n", net::addr_to_string(listener.local_addr())));
     var running = true;
     while (running) {
         let ar = listener.accept_timeout(60000);
@@ -69,7 +70,7 @@ fn main() -> Result<Unit, Error> {
             }
             case err(e) => {
                 if (net::is_timeout(e.message)) {
-                    print("accept timeout, still listening");
+                    print("accept timeout, still listening\n");
                 } else {
                     eprintln(format("accept error: {}", e.message));
                     running = false;
