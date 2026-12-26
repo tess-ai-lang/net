@@ -8,7 +8,9 @@
 // 约定：
 // - 导出函数通过 common:: / backend:: 限定调用底层实现；
 // - 导出函数签名须满足 Tess v0.6.7 L2 插件的 FFI 安全类型集；
-// - 套接字与载荷通过原生控制块（Int 指针）表示，控制块由 backend::alloc_zero 分配。
+// - 套接字与载荷通过原生控制块（Int 指针）表示，控制块由 backend::alloc_zero 分配；
+// - 0.1.1 起导出层的 &String / &[UInt8] 参数直接借用下传，读写走原生缓冲直通，
+//   不再逐字节 push 复制 [UInt8]，避免数组扩容链在插件边界遗留内存。
 
 import "common.tess" as common;
 import "win.tess" as backend;
@@ -22,7 +24,7 @@ pub fn package_name() -> String {
 
 /// 组件包版本（本文件内直接维护）。
 pub fn package_version() -> String {
-    return "0.1.0";
+    return "0.1.1";
 }
 
 /// 组件包目标平台（本文件内直接维护）。
@@ -62,20 +64,6 @@ fn plugin_invalid_argument_message(detail: String) -> String {
 }
 
 // ---- 内部：通用辅助 ----
-
-fn plugin_copy_bytes(data: &[UInt8]) -> [UInt8] {
-    var out: [UInt8] = [];
-    var i = 0;
-    while (i < data.len()) {
-        out.push(data[i]);
-        i += 1;
-    }
-    return out;
-}
-
-fn plugin_copy_text(text: &String) -> String {
-    return text.to_string();
-}
 
 fn plugin_alloc_handle(fd: Int, kind: Int) -> Result<Int, Error> {
     let block = backend::alloc_zero(PLUGIN_HANDLE_SIZE);
@@ -203,7 +191,7 @@ fn plugin_format_addr(addr: backend::SocketAddr) -> String {
 
 // ---- 内部：载荷控制块 ----
 
-fn plugin_alloc_payload(data: [UInt8]) -> Result<Int, Error> {
+fn plugin_alloc_payload(data: &[UInt8]) -> Result<Int, Error> {
     let len = data.len();
     let block = backend::alloc_zero(PLUGIN_PAYLOAD_SIZE);
     if (block == 0) {
@@ -223,6 +211,162 @@ fn plugin_alloc_payload(data: [UInt8]) -> Result<Int, Error> {
     common::store_ptr(block, PLUGIN_PAYLOAD_OFF_PTR, buf);
     common::store_ptr(block, PLUGIN_PAYLOAD_OFF_LEN, len);
     return ok(block);
+}
+
+/// 分配载荷控制块与容量为 `capacity` 的原生数据缓冲（长度初始为 0，接收完成后回填）。
+fn plugin_payload_with_capacity(capacity: Int) -> Result<Int, Error> {
+    let block = backend::alloc_zero(PLUGIN_PAYLOAD_SIZE);
+    if (block == 0) {
+        return err(Error::new(plugin_out_of_memory_message()));
+    }
+    common::store_ptr(block, PLUGIN_PAYLOAD_OFF_PTR, 0);
+    common::store_ptr(block, PLUGIN_PAYLOAD_OFF_LEN, 0);
+    if (capacity <= 0) {
+        return ok(block);
+    }
+    let buf = backend::alloc_zero(capacity);
+    if (buf == 0) {
+        backend::free_mem(block);
+        return err(Error::new(plugin_out_of_memory_message()));
+    }
+    common::store_ptr(block, PLUGIN_PAYLOAD_OFF_PTR, buf);
+    return ok(block);
+}
+
+/// 释放尚未返回给调用方的载荷块（数据缓冲 + 控制块）。
+fn plugin_discard_payload(block: Int) -> Unit {
+    let ptr = common::load_ptr(block, PLUGIN_PAYLOAD_OFF_PTR);
+    if (ptr != 0) {
+        backend::free_mem(ptr);
+        common::store_ptr(block, PLUGIN_PAYLOAD_OFF_PTR, 0);
+    }
+    common::store_ptr(block, PLUGIN_PAYLOAD_OFF_LEN, 0);
+    backend::free_mem(block);
+    return;
+}
+
+fn plugin_payload_data(block: Int) -> Int {
+    return common::load_ptr(block, PLUGIN_PAYLOAD_OFF_PTR);
+}
+
+fn plugin_payload_set_len(block: Int, len: Int) -> Unit {
+    common::store_ptr(block, PLUGIN_PAYLOAD_OFF_LEN, len);
+    return;
+}
+
+fn plugin_read_payload(fd: Int, max_len: Int, timeout_ms: Int) -> Result<Int, Error> {
+    if (max_len <= 0 || max_len > backend::MAX_BUFFER_SIZE) {
+        return err(Error::new(plugin_invalid_argument_message(format("max_len must be in 1..{}", 16777216,))));
+    }
+    let block = plugin_payload_with_capacity(max_len)?;
+    let s = plugin_make_stream(fd);
+    let r = s.read_into(plugin_payload_data(block), max_len, timeout_ms);
+    match (r) {
+        case ok(got) => {
+            plugin_payload_set_len(block, got);
+            return ok(block);
+        }
+        case err(e) => {
+            plugin_discard_payload(block);
+            return err(e);
+        }
+    }
+}
+
+fn plugin_read_exact_payload(fd: Int, len: Int, timeout_ms: Int) -> Result<Int, Error> {
+    if (len < 0 || len > backend::MAX_BUFFER_SIZE) {
+        return err(Error::new(plugin_invalid_argument_message(format("len must be in 0..{}", 16777216,))));
+    }
+    if (len == 0) {
+        return plugin_payload_with_capacity(0);
+    }
+    let block = plugin_payload_with_capacity(len)?;
+    let s = plugin_make_stream(fd);
+    let r = s.read_exact_into(plugin_payload_data(block), len, timeout_ms);
+    match (r) {
+        case ok(_) => {
+            plugin_payload_set_len(block, len);
+            return ok(block);
+        }
+        case err(e) => {
+            plugin_discard_payload(block);
+            return err(e);
+        }
+    }
+}
+
+fn plugin_read_text(fd: Int, max_len: Int, timeout_ms: Int) -> Result<String, Error> {
+    if (max_len <= 0 || max_len > backend::MAX_BUFFER_SIZE) {
+        return err(Error::new(plugin_invalid_argument_message(format("max_len must be in 1..{}", 16777216,))));
+    }
+    let buf = backend::alloc_zero(max_len);
+    if (buf == 0) {
+        return err(Error::new(plugin_out_of_memory_message()));
+    }
+    let s = plugin_make_stream(fd);
+    let r = s.read_into(buf, max_len, timeout_ms);
+    match (r) {
+        case ok(got) => {
+            let text = common::buffer_to_string(buf, got);
+            backend::free_mem(buf);
+            return ok(text);
+        }
+        case err(e) => {
+            backend::free_mem(buf);
+            return err(e);
+        }
+    }
+}
+
+fn plugin_recv_datagram_payload(fd: Int, max_len: Int, timeout_ms: Int) -> Result<Int, Error> {
+    if (max_len <= 0 || max_len > backend::MAX_BUFFER_SIZE) {
+        return err(Error::new(plugin_invalid_argument_message(format("max_len must be in 1..{}", 16777216,))));
+    }
+    let block = plugin_payload_with_capacity(max_len)?;
+    let u = plugin_make_udp(fd);
+    let r = u.recv_into(plugin_payload_data(block), max_len, timeout_ms);
+    match (r) {
+        case ok(got) => {
+            plugin_payload_set_len(block, got);
+            return ok(block);
+        }
+        case err(e) => {
+            plugin_discard_payload(block);
+            return err(e);
+        }
+    }
+}
+
+fn plugin_recv_from_payload(handle: Int, fd: Int, max_len: Int, timeout_ms: Int) -> Result<Int, Error> {
+    if (max_len <= 0 || max_len > backend::MAX_BUFFER_SIZE) {
+        return err(Error::new(plugin_invalid_argument_message(format("max_len must be in 1..{}", 16777216,))));
+    }
+    let block = plugin_payload_with_capacity(max_len)?;
+    let from_addr = backend::alloc_zero(128);
+    if (from_addr == 0) {
+        plugin_discard_payload(block);
+        return err(Error::new(plugin_out_of_memory_message()));
+    }
+    let u = plugin_make_udp(fd);
+    let r = u.recv_from_into(plugin_payload_data(block), max_len, timeout_ms, from_addr);
+    match (r) {
+        case ok(got) => {
+            let ip = common::sockaddr_ip(from_addr);
+            let port = common::sockaddr_port(from_addr);
+            backend::free_mem(from_addr);
+            plugin_record_from(handle, backend::SocketAddr {
+                ip: ip,
+                port: port
+            });
+            plugin_payload_set_len(block, got);
+            return ok(block);
+        }
+        case err(e) => {
+            backend::free_mem(from_addr);
+            plugin_discard_payload(block);
+            return err(e);
+        }
+    }
 }
 
 // ---- 内部：UDP 上次来源地址 ----
@@ -271,17 +415,17 @@ pub fn max_buffer_size() -> Int {
 
 /// 将字符串按 UTF-8 字节展开为字节数组。
 pub fn string_to_bytes(text: &String) -> [UInt8] {
-    return common::string_to_bytes(plugin_copy_text(text));
+    return common::string_to_bytes(text);
 }
 
 /// 将字节数组按 UTF-8 解码为字符串（非法序列替换为 U+FFFD）。
 pub fn bytes_to_string(data: &[UInt8]) -> String {
-    return common::bytes_to_string(plugin_copy_bytes(data));
+    return common::bytes_to_string(data);
 }
 
 /// 将 ip 与 port 格式化为 `ip:port`（IPv6 自动加方括号）。
 pub fn addr_to_string(ip: &String, port: Int) -> String {
-    let host = plugin_copy_text(ip);
+    let host = ip.to_string();
     if (host.contains(":")) {
         return format("[{}]:{}", host, port);
     }
@@ -290,74 +434,74 @@ pub fn addr_to_string(ip: &String, port: Int) -> String {
 
 /// 错误消息是否属于指定类别。
 pub fn is_error_kind(message: &String, kind: &String) -> Bool {
-    return common::is_error_kind(plugin_copy_text(message), plugin_copy_text(kind));
+    return common::is_error_kind(message, kind);
 }
 
 /// 是否为超时错误。
 pub fn is_timeout(message: &String) -> Bool {
-    return common::is_timeout(plugin_copy_text(message));
+    return common::is_timeout(message);
 }
 
 /// 是否为连接被拒绝。
 pub fn is_connection_refused(message: &String) -> Bool {
-    return common::is_connection_refused(plugin_copy_text(message));
+    return common::is_connection_refused(message);
 }
 
 /// 是否为连接被对端重置/中断。
 pub fn is_connection_reset(message: &String) -> Bool {
-    return common::is_connection_reset(plugin_copy_text(message));
+    return common::is_connection_reset(message);
 }
 
 /// 是否为地址已被占用。
 pub fn is_address_in_use(message: &String) -> Bool {
-    return common::is_address_in_use(plugin_copy_text(message));
+    return common::is_address_in_use(message);
 }
 
 /// 是否为主机名解析失败。
 pub fn is_host_not_found(message: &String) -> Bool {
-    return common::is_host_not_found(plugin_copy_text(message));
+    return common::is_host_not_found(message);
 }
 
 /// 是否为权限不足。
 pub fn is_permission_denied(message: &String) -> Bool {
-    return common::is_permission_denied(plugin_copy_text(message));
+    return common::is_permission_denied(message);
 }
 
 /// 是否为连接/句柄已关闭。
 pub fn is_closed(message: &String) -> Bool {
-    return common::is_closed(plugin_copy_text(message));
+    return common::is_closed(message);
 }
 
 /// 是否为非阻塞模式下暂时无数据/暂不可写。
 pub fn is_would_block(message: &String) -> Bool {
-    return common::is_would_block(plugin_copy_text(message));
+    return common::is_would_block(message);
 }
 
 /// 是否为参数非法。
 pub fn is_invalid_argument(message: &String) -> Bool {
-    return common::is_invalid_argument(plugin_copy_text(message));
+    return common::is_invalid_argument(message);
 }
 
 // ---- 导出：域名解析 ----
 
 /// 解析主机名/数字地址，返回按行分隔的 `ip:port` 列表（IPv6 加方括号）。
 pub fn resolve(host: &String, port: Int) -> Result<String, Error> {
-    let addrs = backend::resolve(plugin_copy_text(host), port)?;
-    var out = "";
+    let addrs = backend::resolve(host, port)?;
+    var parts: [String] = [];
     var i = 0;
     while (i < addrs.len()) {
         if (i > 0) {
-            out = out + "\n";
+            parts.push("\n");
         }
-        out = out + plugin_format_addr(addrs[i]);
+        parts.push(plugin_format_addr(addrs[i]));
         i += 1;
     }
-    return ok(out);
+    return ok(common::join_parts(parts));
 }
 
 /// 解析主机名/数字地址并返回地址条数。
 pub fn resolve_count(host: &String, port: Int) -> Result<Int, Error> {
-    let addrs = backend::resolve(plugin_copy_text(host), port)?;
+    let addrs = backend::resolve(host, port)?;
     return ok(addrs.len());
 }
 
@@ -365,7 +509,7 @@ pub fn resolve_count(host: &String, port: Int) -> Result<Int, Error> {
 
 /// 由字节数组创建载荷句柄（调用方负责 `payload_release`）。
 pub fn payload_from_bytes(data: &[UInt8]) -> Result<Int, Error> {
-    return plugin_alloc_payload(plugin_copy_bytes(data));
+    return plugin_alloc_payload(data);
 }
 
 /// 读取载荷句柄中的字节长度。
@@ -391,7 +535,15 @@ pub fn payload_bytes(handle: Int) -> [UInt8] {
 
 /// 读取载荷句柄并按 UTF-8 解码为字符串。
 pub fn payload_text(handle: Int) -> String {
-    return common::bytes_to_string(payload_bytes(handle));
+    if (handle <= 0) {
+        return "";
+    }
+    let ptr = common::load_ptr(handle, PLUGIN_PAYLOAD_OFF_PTR);
+    let len = common::load_ptr(handle, PLUGIN_PAYLOAD_OFF_LEN);
+    if (ptr == 0 || len <= 0) {
+        return "";
+    }
+    return common::buffer_to_string(ptr, len);
 }
 
 /// 释放载荷句柄（幂等：释放数据缓冲并保留控制块以便再次读取长度/重复释放）。
@@ -412,25 +564,25 @@ pub fn payload_release(handle: Int) -> Unit {
 
 /// 建立 TCP 连接（阻塞，无超时），返回连接句柄。
 pub fn tcp_connect(host: &String, port: Int) -> Result<Int, Error> {
-    let stream = backend::tcp_connect(plugin_copy_text(host), port)?;
+    let stream = backend::tcp_connect(host, port)?;
     return plugin_map_stream(stream);
 }
 
 /// 建立 TCP 连接（带超时），返回连接句柄。
 pub fn tcp_connect_timeout(host: &String, port: Int, timeout_ms: Int) -> Result<Int, Error> {
-    let stream = backend::tcp_connect_timeout(plugin_copy_text(host), port, timeout_ms)?;
+    let stream = backend::tcp_connect_timeout(host, port, timeout_ms)?;
     return plugin_map_stream(stream);
 }
 
 /// 监听 TCP 端口，返回监听器句柄。
 pub fn tcp_listen(host: &String, port: Int) -> Result<Int, Error> {
-    let listener = backend::tcp_listen(plugin_copy_text(host), port)?;
+    let listener = backend::tcp_listen(host, port)?;
     return plugin_map_listener(listener);
 }
 
 /// 监听 TCP 端口并指定 backlog，返回监听器句柄。
 pub fn tcp_listen_with_backlog(host: &String, port: Int, backlog: Int) -> Result<Int, Error> {
-    let listener = backend::tcp_listen_with_backlog(plugin_copy_text(host), port, backlog)?;
+    let listener = backend::tcp_listen_with_backlog(host, port, backlog)?;
     return plugin_map_listener(listener);
 }
 
@@ -528,89 +680,79 @@ pub fn stream_is_closed(handle: Int) -> Bool {
 /// 阻塞读取最多 max_len 字节，返回载荷句柄（空载荷表示对端有序关闭）。
 pub fn stream_read(handle: Int, max_len: Int) -> Result<Int, Error> {
     let fd = plugin_handle_fd(handle, PLUGIN_KIND_STREAM, "tcp stream")?;
-    let s = plugin_make_stream(fd);
-    let data = s.read(max_len)?;
-    return plugin_alloc_payload(data);
+    return plugin_read_payload(fd, max_len, -1);
 }
 
 /// 带超时读取最多 max_len 字节，返回载荷句柄。
 pub fn stream_read_timeout(handle: Int, max_len: Int, timeout_ms: Int) -> Result<Int, Error> {
     let fd = plugin_handle_fd(handle, PLUGIN_KIND_STREAM, "tcp stream")?;
-    let s = plugin_make_stream(fd);
-    let data = s.read_timeout(max_len, timeout_ms)?;
-    return plugin_alloc_payload(data);
+    return plugin_read_payload(fd, max_len, timeout_ms);
 }
 
 /// 阻塞读取恰好 len 字节，返回载荷句柄。
 pub fn stream_read_exact(handle: Int, len: Int) -> Result<Int, Error> {
     let fd = plugin_handle_fd(handle, PLUGIN_KIND_STREAM, "tcp stream")?;
-    let s = plugin_make_stream(fd);
-    let data = s.read_exact(len)?;
-    return plugin_alloc_payload(data);
+    return plugin_read_exact_payload(fd, len, -1);
 }
 
 /// 带整体超时读取恰好 len 字节，返回载荷句柄。
 pub fn stream_read_exact_timeout(handle: Int, len: Int, timeout_ms: Int) -> Result<Int, Error> {
     let fd = plugin_handle_fd(handle, PLUGIN_KIND_STREAM, "tcp stream")?;
-    let s = plugin_make_stream(fd);
-    let data = s.read_exact_timeout(len, timeout_ms)?;
-    return plugin_alloc_payload(data);
+    return plugin_read_exact_payload(fd, len, timeout_ms);
 }
 
 /// 阻塞读取并按 UTF-8 解码为字符串。
 pub fn stream_read_text(handle: Int, max_len: Int) -> Result<String, Error> {
     let fd = plugin_handle_fd(handle, PLUGIN_KIND_STREAM, "tcp stream")?;
-    let s = plugin_make_stream(fd);
-    return s.read_text(max_len);
+    return plugin_read_text(fd, max_len, -1);
 }
 
 /// 带超时读取并按 UTF-8 解码为字符串。
 pub fn stream_read_text_timeout(handle: Int, max_len: Int, timeout_ms: Int) -> Result<String, Error> {
     let fd = plugin_handle_fd(handle, PLUGIN_KIND_STREAM, "tcp stream")?;
-    let s = plugin_make_stream(fd);
-    return s.read_text_timeout(max_len, timeout_ms);
+    return plugin_read_text(fd, max_len, timeout_ms);
 }
 
 /// 阻塞发送一次，返回实际发送字节数。
 pub fn stream_write(handle: Int, data: &[UInt8]) -> Result<Int, Error> {
     let fd = plugin_handle_fd(handle, PLUGIN_KIND_STREAM, "tcp stream")?;
     let s = plugin_make_stream(fd);
-    return s.write(plugin_copy_bytes(data));
+    return s.write(data);
 }
 
 /// 带超时发送一次，返回实际发送字节数。
 pub fn stream_write_timeout(handle: Int, data: &[UInt8], timeout_ms: Int) -> Result<Int, Error> {
     let fd = plugin_handle_fd(handle, PLUGIN_KIND_STREAM, "tcp stream")?;
     let s = plugin_make_stream(fd);
-    return s.write_timeout(plugin_copy_bytes(data), timeout_ms);
+    return s.write_timeout(data, timeout_ms);
 }
 
 /// 阻塞发送全部字节。
 pub fn stream_write_all(handle: Int, data: &[UInt8]) -> Result<Unit, Error> {
     let fd = plugin_handle_fd(handle, PLUGIN_KIND_STREAM, "tcp stream")?;
     let s = plugin_make_stream(fd);
-    return s.write_all(plugin_copy_bytes(data));
+    return s.write_all(data);
 }
 
 /// 带整体超时发送全部字节。
 pub fn stream_write_all_timeout(handle: Int, data: &[UInt8], timeout_ms: Int) -> Result<Unit, Error> {
     let fd = plugin_handle_fd(handle, PLUGIN_KIND_STREAM, "tcp stream")?;
     let s = plugin_make_stream(fd);
-    return s.write_all_timeout(plugin_copy_bytes(data), timeout_ms);
+    return s.write_all_timeout(data, timeout_ms);
 }
 
 /// 发送字符串（UTF-8），返回发送字节数。
 pub fn stream_write_text(handle: Int, text: &String) -> Result<Int, Error> {
     let fd = plugin_handle_fd(handle, PLUGIN_KIND_STREAM, "tcp stream")?;
     let s = plugin_make_stream(fd);
-    return s.write_text(plugin_copy_text(text));
+    return s.write_text(text);
 }
 
 /// 发送全部字符串（UTF-8）。
 pub fn stream_write_all_text(handle: Int, text: &String) -> Result<Unit, Error> {
     let fd = plugin_handle_fd(handle, PLUGIN_KIND_STREAM, "tcp stream")?;
     let s = plugin_make_stream(fd);
-    return s.write_all_text(plugin_copy_text(text));
+    return s.write_all_text(text);
 }
 
 /// 半关闭连接（0=Read，1=Write，2=Both）。
@@ -666,13 +808,13 @@ pub fn stream_close(handle: Int) -> Unit {
 
 /// 绑定 UDP 端口，返回 UDP 句柄。
 pub fn udp_bind(host: &String, port: Int) -> Result<Int, Error> {
-    let sock = backend::udp_bind(plugin_copy_text(host), port)?;
+    let sock = backend::udp_bind(host, port)?;
     return plugin_map_udp(sock);
 }
 
 /// 创建已连接远端地址的 UDP 套接字，返回 UDP 句柄。
 pub fn udp_connect(host: &String, port: Int) -> Result<Int, Error> {
-    let sock = backend::udp_connect(plugin_copy_text(host), port)?;
+    let sock = backend::udp_connect(host, port)?;
     return plugin_map_udp(sock);
 }
 
@@ -699,14 +841,14 @@ pub fn udp_is_closed(handle: Int) -> Bool {
 pub fn udp_send_to(handle: Int, data: &[UInt8], host: &String, port: Int) -> Result<Int, Error> {
     let fd = plugin_handle_fd(handle, PLUGIN_KIND_UDP, "udp socket")?;
     let u = plugin_make_udp(fd);
-    return u.send_to(plugin_copy_bytes(data), plugin_copy_text(host), port);
+    return u.send_to(data, host, port);
 }
 
 /// 带超时发送数据报到 host:port，返回发送字节数。
 pub fn udp_send_to_timeout(handle: Int, data: &[UInt8], host: &String, port: Int, timeout_ms: Int) -> Result<Int, Error> {
     let fd = plugin_handle_fd(handle, PLUGIN_KIND_UDP, "udp socket")?;
     let u = plugin_make_udp(fd);
-    return u.send_to_timeout(plugin_copy_bytes(data), plugin_copy_text(host), port, timeout_ms);
+    return u.send_to_timeout(data, host, port, timeout_ms);
 }
 
 /// 阻塞接收数据报并记录来源地址，返回载荷句柄。
@@ -717,10 +859,7 @@ pub fn udp_recv_from(handle: Int, max_len: Int) -> Result<Int, Error> {
 /// 带超时接收数据报并记录来源地址，返回载荷句柄。
 pub fn udp_recv_from_timeout(handle: Int, max_len: Int, timeout_ms: Int) -> Result<Int, Error> {
     let fd = plugin_handle_fd(handle, PLUGIN_KIND_UDP, "udp socket")?;
-    let u = plugin_make_udp(fd);
-    let dgram = u.recv_from_timeout(max_len, timeout_ms)?;
-    plugin_record_from(handle, dgram.from);
-    return plugin_alloc_payload(dgram.data);
+    return plugin_recv_from_payload(handle, fd, max_len, timeout_ms);
 }
 
 /// 上次 `udp_recv_from*` 收到的来源 IP（无记录时为空字符串）。
@@ -733,7 +872,7 @@ pub fn udp_last_from_ip(handle: Int) -> String {
     if (ptr == 0 || len <= 0) {
         return "";
     }
-    return common::bytes_to_string(common::buffer_to_bytes(ptr, len));
+    return common::buffer_to_string(ptr, len);
 }
 
 /// 上次 `udp_recv_from*` 收到的来源端口（无记录时为 0）。
@@ -761,21 +900,21 @@ pub fn udp_last_from_addr(handle: Int) -> String {
 pub fn udp_connect_peer(handle: Int, host: &String, port: Int) -> Result<Unit, Error> {
     let fd = plugin_handle_fd(handle, PLUGIN_KIND_UDP, "udp socket")?;
     let u = plugin_make_udp(fd);
-    return u.connect(plugin_copy_text(host), port);
+    return u.connect(host, port);
 }
 
 /// 阻塞发送数据报（要求套接字已连接），返回发送字节数。
 pub fn udp_send(handle: Int, data: &[UInt8]) -> Result<Int, Error> {
     let fd = plugin_handle_fd(handle, PLUGIN_KIND_UDP, "udp socket")?;
     let u = plugin_make_udp(fd);
-    return u.send(plugin_copy_bytes(data));
+    return u.send(data);
 }
 
 /// 带超时发送数据报（要求套接字已连接），返回发送字节数。
 pub fn udp_send_timeout(handle: Int, data: &[UInt8], timeout_ms: Int) -> Result<Int, Error> {
     let fd = plugin_handle_fd(handle, PLUGIN_KIND_UDP, "udp socket")?;
     let u = plugin_make_udp(fd);
-    return u.send_timeout(plugin_copy_bytes(data), timeout_ms);
+    return u.send_timeout(data, timeout_ms);
 }
 
 /// 阻塞接收数据报（要求套接字已连接），返回载荷句柄。
@@ -786,9 +925,7 @@ pub fn udp_recv(handle: Int, max_len: Int) -> Result<Int, Error> {
 /// 带超时接收数据报（要求套接字已连接），返回载荷句柄。
 pub fn udp_recv_timeout(handle: Int, max_len: Int, timeout_ms: Int) -> Result<Int, Error> {
     let fd = plugin_handle_fd(handle, PLUGIN_KIND_UDP, "udp socket")?;
-    let u = plugin_make_udp(fd);
-    let data = u.recv_timeout(max_len, timeout_ms)?;
-    return plugin_alloc_payload(data);
+    return plugin_recv_datagram_payload(fd, max_len, timeout_ms);
 }
 
 /// 设置 `SO_BROADCAST`。

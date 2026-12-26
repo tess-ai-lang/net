@@ -8,12 +8,13 @@ import std::string;
 import std::cli;
 
 /// 将 Tess 字符串按其 UTF-8 字节展开为字节数组。
-pub fn string_to_bytes(text: String) -> [UInt8] {
+pub fn string_to_bytes(text: &String) -> [UInt8] {
+    let source = text.to_string();
     var out: [UInt8] = [];
-    let n = text.len();
+    let n = source.len();
     var i = 0;
     while (i < n) {
-        let b = string::byte_at(text, i);
+        let b = string::byte_at(source, i);
         out.push(b as UInt8);
         i += 1;
     }
@@ -22,8 +23,11 @@ pub fn string_to_bytes(text: String) -> [UInt8] {
 
 /// 将字节数组按 UTF-8 解码为字符串；非法字节序列替换为 U+FFFD。
 /// 二进制数据请直接使用 [UInt8]，不要经过本函数。
-pub fn bytes_to_string(bytes: [UInt8]) -> String {
+/// 每 32 个码点聚合一次再拼入结果串，避免逐码点整串拼接的平方级复制。
+pub fn bytes_to_string(bytes: &[UInt8]) -> String {
     var out = "";
+    var chunk = "";
+    var chunk_len = 0;
     let n = bytes.len();
     var i = 0;
     while (i < n) {
@@ -69,8 +73,82 @@ pub fn bytes_to_string(bytes: [UInt8]) -> String {
         if (cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
             cp = 0xFFFD;
         }
-        out = out + format("{}", cp as Char);
+        chunk = chunk + format("{}", cp as Char);
+        chunk_len += 1;
+        if (chunk_len == 32) {
+            out = out + chunk;
+            chunk = "";
+            chunk_len = 0;
+        }
         i += need;
+    }
+    if (chunk_len > 0) {
+        out = out + chunk;
+    }
+    return out;
+}
+
+/// 将原生缓冲区中的 `length` 个字节按 UTF-8 解码为字符串（非法序列替换为 U+FFFD）。
+pub fn buffer_to_string(buffer: Int, length: Int) -> String {
+    var out = "";
+    var chunk = "";
+    var chunk_len = 0;
+    let n = length;
+    var i = 0;
+    while (i < n) {
+        let b0 = load_u8_at(buffer, i);
+        var need = 1;
+        var cp = b0;
+        if (b0 < 0x80) {
+            need = 1;
+            cp = b0;
+        } else if (b0 >= 0xF0 && b0 <= 0xF7) {
+            need = 4;
+            cp = b0 & 0x07;
+        } else if (b0 >= 0xE0) {
+            need = 3;
+            cp = b0 & 0x0F;
+        } else if (b0 >= 0xC0) {
+            need = 2;
+            cp = b0 & 0x1F;
+        } else {
+            need = 1;
+            cp = 0xFFFD;
+        }
+        var valid = true;
+        if (i + need > n) {
+            valid = false;
+        }
+        if (valid && need > 1) {
+            var k = 1;
+            while (k < need) {
+                let bx = load_u8_at(buffer, i + k);
+                if ((bx & 0xC0) != 0x80) {
+                    valid = false;
+                    break;
+                }
+                cp = (cp << 6) | (bx & 0x3F);
+                k += 1;
+            }
+        }
+        if (!valid) {
+            need = 1;
+            cp = 0xFFFD;
+        }
+        if (cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
+            cp = 0xFFFD;
+        }
+        chunk = chunk + format("{}", cp as Char);
+        chunk_len += 1;
+        if (chunk_len == 32) {
+            out = out + chunk;
+            chunk = "";
+            chunk_len = 0;
+        }
+        i += need;
+    }
+    if (chunk_len > 0) {
+        out = out + chunk;
     }
     return out;
 }
@@ -140,6 +218,18 @@ pub fn store_u32_le(ptr: Int, offset: Int, value: Int) -> Unit {
     return;
 }
 
+/// 将字符串按 UTF-8 字节写入原生缓冲区（不追加 NUL），返回字节长度。
+pub fn string_to_buffer(text: &String, buffer: Int) -> Int {
+    let source = text.to_string();
+    let n = source.len();
+    var i = 0;
+    while (i < n) {
+        store_u8_at(buffer, i, string::byte_at(source, i));
+        i += 1;
+    }
+    return n;
+}
+
 /// 将字符串按 UTF-8 字节写入原生缓冲区并追加 NUL 终止符，返回字节长度（不含 NUL）。
 pub fn write_cstr(buffer: Int, text: String) -> Int {
     let n = text.len();
@@ -153,7 +243,7 @@ pub fn write_cstr(buffer: Int, text: String) -> Int {
 }
 
 /// 将字节数组拷贝到原生缓冲区，返回字节数。
-pub fn bytes_to_buffer(bytes: [UInt8], buffer: Int) -> Int {
+pub fn bytes_to_buffer(bytes: &[UInt8], buffer: Int) -> Int {
     let n = bytes.len();
     var i = 0;
     while (i < n) {
@@ -207,16 +297,43 @@ pub fn format_ipv4_at(ptr: Int) -> String {
 
 /// 将指向 16 字节 IPv6 网络地址的指针格式化为十六进制分组（不压缩零段）。
 pub fn format_ipv6_at(ptr: Int) -> String {
-    var out = "";
+    var parts: [String] = [];
     var i = 0;
     while (i < 8) {
         if (i > 0) {
-            out = out + ":";
+            parts.push(":");
         }
-        out = out + hex_group(load_u16_be(ptr, i * 2));
+        parts.push(hex_group(load_u16_be(ptr, i * 2)));
         i += 1;
     }
-    return out;
+    return join_parts(parts);
+}
+
+/// 均衡合并字符串片段：相邻两两合并（层数 O(log k)），
+/// 总复制量 O(n log k)，避免逐段 `+` 的 O(n²) 平方级复制与中间串分配。
+pub fn join_parts(parts: [String]) -> String {
+    let count = parts.len();
+    if (count == 0) {
+        return "";
+    }
+    if (count == 1) {
+        return parts[0];
+    }
+    var current = parts;
+    while (current.len() > 1) {
+        var next: [String] = [];
+        var index = 0;
+        while (index < current.len()) {
+            if (index + 1 < current.len()) {
+                next.push(current[index] + current[index + 1]);
+            } else {
+                next.push(current[index]);
+            }
+            index += 2;
+        }
+        current = next;
+    }
+    return current[0];
 }
 
 /// 读取 sockaddr 的地址族（AF_INET=2，AF_INET6=23 等，宿主字节序）。
@@ -269,51 +386,70 @@ pub fn detect_platform() -> String {
 }
 
 /// 判断错误消息是否属于指定类别（与 `Error.message` 的前缀匹配）。
-pub fn is_error_kind(message: String, kind: String) -> Bool {
-    return message.starts_with(kind + ": ");
+/// 直接比较前缀与 `: ` 字节，不再拼接 `kind + ": "` 临时字符串。
+pub fn is_error_kind(message: &String, kind: &String) -> Bool {
+    let prefix_len = kind.len();
+    if (message.len() < prefix_len + 2) {
+        return false;
+    }
+    let prefix = kind.to_string();
+    if (!message.starts_with(prefix)) {
+        return false;
+    }
+    let local = message.to_string();
+    return string::byte_at(local, prefix_len) == 58 && string::byte_at(local, prefix_len + 1) == 32;
 }
 
 /// 是否为超时错误。
-pub fn is_timeout(message: String) -> Bool {
-    return is_error_kind(message, "timeout");
+pub fn is_timeout(message: &String) -> Bool {
+    let kind = "timeout";
+    return is_error_kind(message, &kind);
 }
 
 /// 是否为连接被拒绝。
-pub fn is_connection_refused(message: String) -> Bool {
-    return is_error_kind(message, "connection refused");
+pub fn is_connection_refused(message: &String) -> Bool {
+    let kind = "connection refused";
+    return is_error_kind(message, &kind);
 }
 
 /// 是否为连接被对端重置/中断。
-pub fn is_connection_reset(message: String) -> Bool {
-    return is_error_kind(message, "connection reset");
+pub fn is_connection_reset(message: &String) -> Bool {
+    let kind = "connection reset";
+    return is_error_kind(message, &kind);
 }
 
 /// 是否为地址已被占用。
-pub fn is_address_in_use(message: String) -> Bool {
-    return is_error_kind(message, "address already in use");
+pub fn is_address_in_use(message: &String) -> Bool {
+    let kind = "address already in use";
+    return is_error_kind(message, &kind);
 }
 
 /// 是否为主机名解析失败。
-pub fn is_host_not_found(message: String) -> Bool {
-    return is_error_kind(message, "host not found");
+pub fn is_host_not_found(message: &String) -> Bool {
+    let kind = "host not found";
+    return is_error_kind(message, &kind);
 }
 
 /// 是否为权限不足。
-pub fn is_permission_denied(message: String) -> Bool {
-    return is_error_kind(message, "permission denied");
+pub fn is_permission_denied(message: &String) -> Bool {
+    let kind = "permission denied";
+    return is_error_kind(message, &kind);
 }
 
 /// 是否为连接/句柄已关闭。
-pub fn is_closed(message: String) -> Bool {
-    return is_error_kind(message, "closed");
+pub fn is_closed(message: &String) -> Bool {
+    let kind = "closed";
+    return is_error_kind(message, &kind);
 }
 
 /// 是否为非阻塞模式下暂时无数据/暂不可写。
-pub fn is_would_block(message: String) -> Bool {
-    return is_error_kind(message, "would block");
+pub fn is_would_block(message: &String) -> Bool {
+    let kind = "would block";
+    return is_error_kind(message, &kind);
 }
 
 /// 是否为参数非法。
-pub fn is_invalid_argument(message: String) -> Bool {
-    return is_error_kind(message, "invalid argument");
+pub fn is_invalid_argument(message: &String) -> Bool {
+    let kind = "invalid argument";
+    return is_error_kind(message, &kind);
 }

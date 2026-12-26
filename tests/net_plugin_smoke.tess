@@ -61,7 +61,7 @@ fn expect_unit(r: Result<Unit, Error>, ctx: String) -> Unit {
 
 fn check_metadata() -> Unit {
     assert(expect_text(tess_net::package_name(), "package_name") == "tess.net", "package name");
-    assert(expect_text(tess_net::package_version(), "package_version").len() > 0, "package version");
+    assert(expect_text(tess_net::package_version(), "package_version") == "0.1.1", "package version");
     assert(expect_text(tess_net::package_platform(), "package_platform") == "win-x64", "package platform");
     assert(expect_text(tess_net::current_platform(), "current_platform") == "windows", "platform windows");
     assert(expect_bool(tess_net::is_platform_supported(), "is_platform_supported"), "platform supported");
@@ -83,6 +83,9 @@ fn check_helpers() -> Unit {
     assert(expect_text(tess_net::payload_text(handle), "payload_text") == text, "payload text");
     expect_unit(tess_net::payload_release(handle), "payload_release");
     assert(expect_int(tess_net::payload_len(handle), "payload_len after release") == 0, "released payload");
+    expect_unit(tess_net::payload_release(handle), "payload_release idempotent");
+    assert(expect_bytes(tess_net::payload_bytes(handle), "payload_bytes after release").len() == 0, "released bytes empty");
+    assert(expect_text(tess_net::payload_text(handle), "payload_text after release") == "", "released text empty");
 
     let host_ip = "127.0.0.1";
     assert(expect_text(tess_net::addr_to_string(&host_ip, 80), "addr_to_string") == "127.0.0.1:80", "ipv4 format");
@@ -142,6 +145,26 @@ fn check_tcp() -> Unit {
     let echoed = expect_bytes(tess_net::payload_bytes(echo_payload), "payload_bytes echo");
     expect_unit(tess_net::payload_release(echo_payload), "payload_release echo");
     assert(expect_text(tess_net::bytes_to_string(&echoed), "bytes_to_string echo") == "ping", "echo text");
+
+    let text_payload = "Tess 文本 echo";
+    expect_int(tess_net::stream_write_text(client, &text_payload), "stream_write_text");
+    let read_text = expect_text(tess_net::stream_read_text(server_side, 64), "stream_read_text");
+    assert(read_text == text_payload, "stream_read_text utf8");
+    expect_unit(tess_net::stream_write_all_text(server_side, &text_payload), "stream_write_all_text");
+    let read_text_timeout = expect_text(tess_net::stream_read_text_timeout(client, 64, 3000), "stream_read_text_timeout");
+    assert(read_text_timeout == text_payload, "stream_read_text_timeout utf8");
+
+    // 大载荷往返：覆盖原生缓冲直读的分块解码与写入
+    var large_text = "";
+    var li = 0;
+    while (li < 256) {
+        large_text = large_text + "abcdefgh01234567";
+        li += 1;
+    }
+    expect_unit(tess_net::stream_write_all_text(client, &large_text), "stream_write_all_text large");
+    let large_payload = expect_int(tess_net::stream_read_exact_timeout(server_side, large_text.len(), 3000), "stream_read_exact_timeout large");
+    assert(expect_text(tess_net::payload_text(large_payload), "payload_text large") == large_text, "large payload text");
+    expect_unit(tess_net::payload_release(large_payload), "payload_release large");
 
     expect_unit(tess_net::stream_set_nodelay(client, true), "stream_set_nodelay");
     expect_unit(tess_net::stream_set_keepalive(client, true), "stream_set_keepalive");

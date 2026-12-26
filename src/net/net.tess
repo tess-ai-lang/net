@@ -107,97 +107,97 @@ pub fn addr_to_string(addr: SocketAddr) -> String {
 }
 
 /// 通过 getaddrinfo 解析主机名/数字地址（IPv4 与 IPv6），返回全部地址。
-pub fn resolve(host: String, port: Int) -> Result<[SocketAddr], Error> {
+pub fn resolve(host: &String, port: Int) -> Result<[SocketAddr], Error> {
     return backend::resolve(host, port);
 }
 
 /// 建立 TCP 连接（阻塞，无超时）。
-pub fn tcp_connect(host: String, port: Int) -> Result<TcpStream, Error> {
+pub fn tcp_connect(host: &String, port: Int) -> Result<TcpStream, Error> {
     return map_stream(backend::tcp_connect(host, port));
 }
 
 /// 建立 TCP 连接；timeout_ms < 0 表示无限阻塞，0 表示立即超时检查。
-pub fn tcp_connect_timeout(host: String, port: Int, timeout_ms: Int) -> Result<TcpStream, Error> {
+pub fn tcp_connect_timeout(host: &String, port: Int, timeout_ms: Int) -> Result<TcpStream, Error> {
     return map_stream(backend::tcp_connect_timeout(host, port, timeout_ms));
 }
 
 /// 监听 TCP 端口（默认 backlog 128）。host 为空或 "0.0.0.0" 时监听全部 IPv4 地址。
-pub fn tcp_listen(host: String, port: Int) -> Result<TcpListener, Error> {
+pub fn tcp_listen(host: &String, port: Int) -> Result<TcpListener, Error> {
     return map_listener(backend::tcp_listen(host, port));
 }
 
 /// 监听 TCP 端口并指定 listen backlog。
-pub fn tcp_listen_with_backlog(host: String, port: Int, backlog: Int,) -> Result<TcpListener, Error> {
+pub fn tcp_listen_with_backlog(host: &String, port: Int, backlog: Int,) -> Result<TcpListener, Error> {
     return map_listener(backend::tcp_listen_with_backlog(host, port, backlog));
 }
 
 /// 绑定 UDP 端口。host 为空或 "0.0.0.0" 时绑定全部 IPv4 接口；端口 0 表示随机分配。
-pub fn udp_bind(host: String, port: Int) -> Result<UdpSocket, Error> {
+pub fn udp_bind(host: &String, port: Int) -> Result<UdpSocket, Error> {
     return backend::udp_bind(host, port);
 }
 
 /// 创建已连接远端地址的 UDP 套接字（可调用 send/recv）。
-pub fn udp_connect(host: String, port: Int) -> Result<UdpSocket, Error> {
+pub fn udp_connect(host: &String, port: Int) -> Result<UdpSocket, Error> {
     return backend::udp_connect(host, port);
 }
 
 /// 将 Tess 字符串按其 UTF-8 字节展开为字节数组。
-pub fn string_to_bytes(text: String) -> [UInt8] {
+pub fn string_to_bytes(text: &String) -> [UInt8] {
     return backend::string_to_bytes(text);
 }
 
 /// 将字节数组按 UTF-8 解码为字符串；非法字节序列替换为 U+FFFD。
-pub fn bytes_to_string(bytes: [UInt8]) -> String {
+pub fn bytes_to_string(bytes: &[UInt8]) -> String {
     return backend::bytes_to_string(bytes);
 }
 
 /// 判断错误消息是否属于指定类别（与 `Error.message` 的前缀匹配）。
-pub fn is_error_kind(message: String, kind: String) -> Bool {
+pub fn is_error_kind(message: &String, kind: &String) -> Bool {
     return backend::is_error_kind(message, kind);
 }
 
 /// 是否为超时错误。
-pub fn is_timeout(message: String) -> Bool {
+pub fn is_timeout(message: &String) -> Bool {
     return backend::is_timeout(message);
 }
 
 /// 是否为连接被拒绝。
-pub fn is_connection_refused(message: String) -> Bool {
+pub fn is_connection_refused(message: &String) -> Bool {
     return backend::is_connection_refused(message);
 }
 
 /// 是否为连接被对端重置/中断。
-pub fn is_connection_reset(message: String) -> Bool {
+pub fn is_connection_reset(message: &String) -> Bool {
     return backend::is_connection_reset(message);
 }
 
 /// 是否为地址已被占用。
-pub fn is_address_in_use(message: String) -> Bool {
+pub fn is_address_in_use(message: &String) -> Bool {
     return backend::is_address_in_use(message);
 }
 
 /// 是否为主机名解析失败。
-pub fn is_host_not_found(message: String) -> Bool {
+pub fn is_host_not_found(message: &String) -> Bool {
     return backend::is_host_not_found(message);
 }
 
 /// 是否为权限不足。
-pub fn is_permission_denied(message: String) -> Bool {
+pub fn is_permission_denied(message: &String) -> Bool {
     return backend::is_permission_denied(message);
 }
 
 /// 是否为连接/句柄已关闭。
-pub fn is_closed(message: String) -> Bool {
+pub fn is_closed(message: &String) -> Bool {
     return backend::is_closed(message);
 }
 
 /// 是否为非阻塞模式下暂时无数据/暂不可写。
-pub fn is_would_block(message: String) -> Bool {
+pub fn is_would_block(message: &String) -> Bool {
     return backend::is_would_block(message);
 }
 
 /// 是否为参数非法。
-pub fn is_invalid_argument(message: String) -> Bool {
+pub fn is_invalid_argument(message: &String) -> Bool {
     return backend::is_invalid_argument(message);
 }
 
@@ -274,33 +274,43 @@ impl TcpStream {
         return self.inner.read_exact_timeout(len, timeout_ms);
     }
 
+    /// 读取最多 max_len 字节到原生缓冲区（`dst` 为可写 Int 地址），返回实际读取字节数。
+    pub fn read_into(self: &Self, dst: Int, max_len: Int, timeout_ms: Int) -> Result<Int, Error> {
+        return self.inner.read_into(dst, max_len, timeout_ms);
+    }
+
+    /// 读取恰好 `len` 字节到原生缓冲区（`dst` 为可写 Int 地址）。
+    pub fn read_exact_into(self: &Self, dst: Int, len: Int, timeout_ms: Int) -> Result<Unit, Error> {
+        return self.inner.read_exact_into(dst, len, timeout_ms);
+    }
+
     /// 阻塞发送一次，返回实际发送字节数。
-    pub fn write(self: &Self, data: [UInt8]) -> Result<Int, Error> {
+    pub fn write(self: &Self, data: &[UInt8]) -> Result<Int, Error> {
         return self.inner.write(data);
     }
 
     /// 带超时发送一次，返回实际发送字节数。
-    pub fn write_timeout(self: &Self, data: [UInt8], timeout_ms: Int) -> Result<Int, Error> {
+    pub fn write_timeout(self: &Self, data: &[UInt8], timeout_ms: Int) -> Result<Int, Error> {
         return self.inner.write_timeout(data, timeout_ms);
     }
 
     /// 阻塞发送全部字节。
-    pub fn write_all(self: &Self, data: [UInt8]) -> Result<Unit, Error> {
+    pub fn write_all(self: &Self, data: &[UInt8]) -> Result<Unit, Error> {
         return self.inner.write_all(data);
     }
 
     /// 带整体超时发送全部字节。
-    pub fn write_all_timeout(self: &Self, data: [UInt8], timeout_ms: Int) -> Result<Unit, Error> {
+    pub fn write_all_timeout(self: &Self, data: &[UInt8], timeout_ms: Int) -> Result<Unit, Error> {
         return self.inner.write_all_timeout(data, timeout_ms);
     }
 
     /// 发送字符串（UTF-8），返回发送字节数。
-    pub fn write_text(self: &Self, text: String) -> Result<Int, Error> {
+    pub fn write_text(self: &Self, text: &String) -> Result<Int, Error> {
         return self.inner.write_text(text);
     }
 
     /// 发送全部字符串（UTF-8）。
-    pub fn write_all_text(self: &Self, text: String) -> Result<Unit, Error> {
+    pub fn write_all_text(self: &Self, text: &String) -> Result<Unit, Error> {
         return self.inner.write_all_text(text);
     }
 

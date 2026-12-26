@@ -1,6 +1,6 @@
 [package]
 name = "tess_net"
-version = "0.1.0"
+version = "0.1.1"
 
 [lib]
 kind = "cdylib"
@@ -95,4 +95,4 @@ udp_close = { symbol = "tess_net_udp_close" }
 plugin-mode = "static"
 
 [plugins.tess_net]
-tlb = "dist/tess.net.0.1.0.tlb"
+tlb = "dist/tess.net.0.1.1.tlb"
