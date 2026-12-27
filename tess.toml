@@ -1,6 +1,6 @@
 [package]
 name = "tess_net"
-version = "0.1.1"
+version = "0.1.2"
 
 [lib]
 kind = "cdylib"
@@ -16,6 +16,8 @@ current_platform = { symbol = "tess_net_current_platform" }
 is_platform_supported = { symbol = "tess_net_is_platform_supported" }
 default_backlog = { symbol = "tess_net_default_backlog" }
 max_buffer_size = { symbol = "tess_net_max_buffer_size" }
+buffer_alloc = { symbol = "tess_net_buffer_alloc" }
+buffer_free = { symbol = "tess_net_buffer_free" }
 string_to_bytes = { symbol = "tess_net_string_to_bytes" }
 bytes_to_string = { symbol = "tess_net_bytes_to_string" }
 addr_to_string = { symbol = "tess_net_addr_to_string" }
@@ -35,6 +37,7 @@ payload_from_bytes = { symbol = "tess_net_payload_from_bytes" }
 payload_len = { symbol = "tess_net_payload_len" }
 payload_bytes = { symbol = "tess_net_payload_bytes" }
 payload_text = { symbol = "tess_net_payload_text" }
+payload_text_into = { symbol = "tess_net_payload_text_into" }
 payload_release = { symbol = "tess_net_payload_release" }
 tcp_connect = { symbol = "tess_net_tcp_connect" }
 tcp_connect_timeout = { symbol = "tess_net_tcp_connect_timeout" }
@@ -58,6 +61,7 @@ stream_read_exact = { symbol = "tess_net_stream_read_exact" }
 stream_read_exact_timeout = { symbol = "tess_net_stream_read_exact_timeout" }
 stream_read_text = { symbol = "tess_net_stream_read_text" }
 stream_read_text_timeout = { symbol = "tess_net_stream_read_text_timeout" }
+stream_read_text_into = { symbol = "tess_net_stream_read_text_into" }
 stream_write = { symbol = "tess_net_stream_write" }
 stream_write_timeout = { symbol = "tess_net_stream_write_timeout" }
 stream_write_all = { symbol = "tess_net_stream_write_all" }
@@ -95,4 +99,4 @@ udp_close = { symbol = "tess_net_udp_close" }
 plugin-mode = "static"
 
 [plugins.tess_net]
-tlb = "dist/tess.net.0.1.1.tlb"
+tlb = "dist/tess.net.0.1.2.tlb"

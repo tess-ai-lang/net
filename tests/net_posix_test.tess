@@ -691,3 +691,136 @@ test "error predicates byte prefix" {
     assert(net::is_closed(&closed_msg), "closed prefix");
     assert(!net::is_closed(&msg), "different kind");
 }
+
+test "common buffer_decode_utf8 ascii multibyte invalid and capacity" {
+    let src = net::alloc_zero(32);
+    let dst = net::alloc_zero(64);
+    assert(src != 0 && dst != 0, "decode buffers allocated");
+    // "T网" + 4 字节 emoji + 非法 0xFF + "A"
+    common::store_u8_at(src, 0, 84);
+    common::store_u8_at(src, 1, 0xE7);
+    common::store_u8_at(src, 2, 0xBD);
+    common::store_u8_at(src, 3, 0x91);
+    common::store_u8_at(src, 4, 0xF0);
+    common::store_u8_at(src, 5, 0x9F);
+    common::store_u8_at(src, 6, 0x98);
+    common::store_u8_at(src, 7, 0x80);
+    common::store_u8_at(src, 8, 0xFF);
+    common::store_u8_at(src, 9, 65);
+    let expect = format("T{}", 0x7F51 as Char) + format("{}", 0x1F600 as Char) + format("{}", 65533 as Char) + "A";
+    let n = common::buffer_decode_utf8(src, 10, dst, 64);
+    assert(n == expect.len(), "decode written byte count");
+    assert(common::buffer_to_string(dst, n) == expect, "decode content matches");
+    assert(common::buffer_decode_utf8(src, 10, dst, 2) == -1, "decode capacity insufficient");
+    assert(common::buffer_decode_utf8(src, 0, dst, 64) == 0, "decode empty input");
+    net::free_mem(src);
+    net::free_mem(dst);
+}
+
+test "tcp read_text_into native buffer" {
+    let loopback = "127.0.0.1";
+    var listener = unwrap_listener(net::tcp_listen(&loopback, 0), "listen");
+    let port = listener.local_addr().port;
+    var client = unwrap_stream(net::tcp_connect_timeout(&loopback, port, 2000), "connect");
+    var server = unwrap_stream(listener.accept_timeout(2000), "accept");
+
+    let text = "Tess 网络 ready";
+    let w1 = client.write_all_text(&text);
+    match (w1) {
+        case ok(_) => {}
+        case err(e) => {
+            panic(format("write_all_text failed: {}", e.message));
+        }
+    }
+    let dst = net::alloc_zero(64 * 3);
+    assert(dst != 0, "text buffer allocated");
+    let r1 = server.read_text_into(dst, 64 * 3, 64, 2000);
+    match (r1) {
+        case ok(n) => {
+            assert(n == text.len(), "read_text_into byte count");
+            assert(common::buffer_to_string(dst, n) == text, "read_text_into utf8");
+        }
+        case err(e) => {
+            panic(format("read_text_into failed: {}", e.message));
+        }
+    }
+
+    var raw: [UInt8] = [65, 255, 66];
+    let w2 = client.write_all(&raw);
+    match (w2) {
+        case ok(_) => {}
+        case err(e) => {
+            panic(format("write_all raw failed: {}", e.message));
+        }
+    }
+    let r2 = server.read_text_into(dst, 64 * 3, 64, 2000);
+    match (r2) {
+        case ok(n) => {
+            let expected = format("A{}B", 65533 as Char);
+            assert(n == expected.len(), "read_text_into invalid byte count");
+            assert(common::buffer_to_string(dst, n) == expected, "read_text_into invalid byte replaced");
+        }
+        case err(e) => {
+            panic(format("read_text_into invalid failed: {}", e.message));
+        }
+    }
+
+    let w3 = client.write_all(&raw);
+    match (w3) {
+        case ok(_) => {}
+        case err(e) => {
+            panic(format("second write_all raw failed: {}", e.message));
+        }
+    }
+    let r3 = server.read_text_into(dst, 2, 64, 2000);
+    match (r3) {
+        case ok(_) => {
+            panic("read_text_into must fail when dst_cap is too small");
+        }
+        case err(e) => {
+            assert(invalid_arg_msg(e.message), "dst_cap too small is invalid argument");
+        }
+    }
+
+    let r_zero = server.read_text_into(0, 8, 8, 100);
+    match (r_zero) {
+        case ok(_) => {
+            panic("read_text_into zero dst must fail");
+        }
+        case err(e) => {
+            assert(invalid_arg_msg(e.message), "zero dst is invalid argument");
+        }
+    }
+    let r_cap = server.read_text_into(dst, 0, 8, 100);
+    match (r_cap) {
+        case ok(_) => {
+            panic("read_text_into zero dst_cap must fail");
+        }
+        case err(e) => {
+            assert(invalid_arg_msg(e.message), "zero dst_cap is invalid argument");
+        }
+    }
+    let r_len = server.read_text_into(dst, 8, 0, 100);
+    match (r_len) {
+        case ok(_) => {
+            panic("read_text_into zero max_len must fail");
+        }
+        case err(e) => {
+            assert(invalid_arg_msg(e.message), "zero max_len is invalid argument");
+        }
+    }
+
+    client.close();
+    let r_closed = server.read_text_into(dst, 64 * 3, 16, 2000);
+    match (r_closed) {
+        case ok(n) => {
+            assert(n == 0, "peer close yields zero bytes");
+        }
+        case err(e) => {
+            panic(format("read_text_into peer close failed: {}", e.message));
+        }
+    }
+    net::free_mem(dst);
+    server.close();
+    listener.close();
+}

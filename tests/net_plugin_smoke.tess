@@ -3,6 +3,7 @@
 // 单线程回环：利用 listen backlog 使 connect 在 accept 之前即可完成。
 
 import plugin::tess_net;
+import "../src/net/common.tess" as common;
 
 fn expect_int(r: Result<Int, Error>, ctx: String) -> Int {
     match (r) {
@@ -61,7 +62,7 @@ fn expect_unit(r: Result<Unit, Error>, ctx: String) -> Unit {
 
 fn check_metadata() -> Unit {
     assert(expect_text(tess_net::package_name(), "package_name") == "tess.net", "package name");
-    assert(expect_text(tess_net::package_version(), "package_version") == "0.1.1", "package version");
+    assert(expect_text(tess_net::package_version(), "package_version") == "0.1.2", "package version");
     assert(expect_text(tess_net::package_platform(), "package_platform") == "win-x64", "package platform");
     assert(expect_text(tess_net::current_platform(), "current_platform") == "windows", "platform windows");
     assert(expect_bool(tess_net::is_platform_supported(), "is_platform_supported"), "platform supported");
@@ -81,11 +82,39 @@ fn check_helpers() -> Unit {
     let copy = expect_bytes(tess_net::payload_bytes(handle), "payload_bytes");
     assert(copy.len() == bytes.len(), "payload copy length");
     assert(expect_text(tess_net::payload_text(handle), "payload_text") == text, "payload text");
+
+    // 零 String 载荷文本解码：写入调用方原生缓冲
+    let text_buf = expect_int(tess_net::buffer_alloc(64), "buffer_alloc");
+    assert(text_buf != 0, "payload text buffer allocated");
+    let text_len = expect_int(tess_net::payload_text_into(handle, text_buf, 64), "payload_text_into");
+    assert(text_len == bytes.len(), "payload_text_into byte count");
+    assert(common::buffer_to_string(text_buf, text_len) == text, "payload_text_into utf8");
+    match (tess_net::payload_text_into(handle, text_buf, 1)) {
+        case ok(_) => {
+            panic("payload_text_into must fail when dst_cap is too small");
+        }
+        case err(e) => {
+            let msg = e.message;
+            assert(expect_bool(tess_net::is_invalid_argument(&msg), "payload_text_into small is_invalid_argument"), "payload_text_into small prefix");
+        }
+    }
+    let invalid_raw: [UInt8] = [65, 255, 66];
+    let invalid_handle = expect_int(tess_net::payload_from_bytes(&invalid_raw), "payload_from_bytes invalid");
+    let invalid_len = expect_int(tess_net::payload_text_into(invalid_handle, text_buf, 64), "payload_text_into invalid");
+    let invalid_expected = format("A{}B", 65533 as Char);
+    assert(invalid_len == invalid_expected.len(), "payload_text_into invalid byte count");
+    assert(common::buffer_to_string(text_buf, invalid_len) == invalid_expected, "payload_text_into invalid byte replaced");
+    expect_unit(tess_net::payload_release(invalid_handle), "payload_release invalid");
+    expect_unit(tess_net::buffer_free(text_buf), "buffer_free");
     expect_unit(tess_net::payload_release(handle), "payload_release");
     assert(expect_int(tess_net::payload_len(handle), "payload_len after release") == 0, "released payload");
     expect_unit(tess_net::payload_release(handle), "payload_release idempotent");
     assert(expect_bytes(tess_net::payload_bytes(handle), "payload_bytes after release").len() == 0, "released bytes empty");
     assert(expect_text(tess_net::payload_text(handle), "payload_text after release") == "", "released text empty");
+    let empty_buf = expect_int(tess_net::buffer_alloc(16), "buffer_alloc empty");
+    assert(empty_buf != 0, "released payload text buffer allocated");
+    assert(expect_int(tess_net::payload_text_into(handle, empty_buf, 16), "payload_text_into after release") == 0, "released payload text empty");
+    expect_unit(tess_net::buffer_free(empty_buf), "buffer_free empty");
 
     let host_ip = "127.0.0.1";
     assert(expect_text(tess_net::addr_to_string(&host_ip, 80), "addr_to_string") == "127.0.0.1:80", "ipv4 format");
@@ -153,6 +182,28 @@ fn check_tcp() -> Unit {
     expect_unit(tess_net::stream_write_all_text(server_side, &text_payload), "stream_write_all_text");
     let read_text_timeout = expect_text(tess_net::stream_read_text_timeout(client, 64, 3000), "stream_read_text_timeout");
     assert(read_text_timeout == text_payload, "stream_read_text_timeout utf8");
+
+    // 零 String 文本读：写入调用方原生缓冲并校验解码结果
+    let text_buf = expect_int(tess_net::buffer_alloc(64 * 3), "buffer_alloc text");
+    assert(text_buf != 0, "buffer_alloc text buffer");
+    expect_int(tess_net::stream_write_text(client, &text_payload), "stream_write_text into");
+    let into_len = expect_int(tess_net::stream_read_text_into(server_side, 64, 3000, text_buf, 64 * 3), "stream_read_text_into");
+    assert(into_len == text_payload.len(), "stream_read_text_into byte count");
+    assert(common::buffer_to_string(text_buf, into_len) == text_payload, "stream_read_text_into utf8");
+    expect_int(tess_net::stream_write_text(client, &text_payload), "stream_write_text into small");
+    match (tess_net::stream_read_text_into(server_side, 64, 3000, text_buf, 1)) {
+        case ok(_) => {
+            panic("stream_read_text_into must fail when dst_cap is too small");
+        }
+        case err(e) => {
+            let msg = e.message;
+            assert(expect_bool(tess_net::is_invalid_argument(&msg), "stream_read_text_into small is_invalid_argument"), "stream_read_text_into small prefix");
+        }
+    }
+    expect_unit(tess_net::buffer_free(text_buf), "buffer_free");
+    expect_unit(tess_net::buffer_free(0), "buffer_free zero");
+    assert(expect_int(tess_net::buffer_alloc(0), "buffer_alloc zero") == 0, "buffer_alloc zero size");
+    assert(expect_int(tess_net::buffer_alloc(-1), "buffer_alloc negative") == 0, "buffer_alloc negative size");
 
     // 大载荷往返：覆盖原生缓冲直读的分块解码与写入
     var large_text = "";

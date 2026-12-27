@@ -11,6 +11,9 @@
 // - 套接字与载荷通过原生控制块（Int 指针）表示，控制块由 backend::alloc_zero 分配；
 // - 0.1.1 起导出层的 &String / &[UInt8] 参数直接借用下传，读写走原生缓冲直通，
 //   不再逐字节 push 复制 [UInt8]，避免数组扩容链在插件边界遗留内存。
+// - 0.1.2 起新增零 String 文本读导出：buffer_alloc / buffer_free 管理调用方原生缓冲，
+//   stream_read_text_into / payload_text_into 将 UTF-8 文本直接解码写入原生缓冲，
+//   成功路径不构造任何 String，避免跨插件边界的 String 残留。
 
 import "common.tess" as common;
 import "win.tess" as backend;
@@ -24,7 +27,7 @@ pub fn package_name() -> String {
 
 /// 组件包版本（本文件内直接维护）。
 pub fn package_version() -> String {
-    return "0.1.1";
+    return "0.1.2";
 }
 
 /// 组件包目标平台（本文件内直接维护）。
@@ -296,26 +299,41 @@ fn plugin_read_exact_payload(fd: Int, len: Int, timeout_ms: Int) -> Result<Int, 
 }
 
 fn plugin_read_text(fd: Int, max_len: Int, timeout_ms: Int) -> Result<String, Error> {
+    var status = 3;
+    var err_msg = "";
+    var text = "";
     if (max_len <= 0 || max_len > backend::MAX_BUFFER_SIZE) {
+        status = 1;
+    } else {
+        let buf = backend::alloc_zero(max_len);
+        if (buf == 0) {
+            status = 2;
+        } else {
+            let s = plugin_make_stream(fd);
+            let r = s.read_into(buf, max_len, timeout_ms);
+            match (r) {
+                case ok(got) => {
+                    text = common::buffer_to_string(buf, got);
+                    status = 0;
+                }
+                case err(e) => {
+                    err_msg = e.message;
+                    status = 3;
+                }
+            }
+            backend::free_mem(buf);
+        }
+    }
+    if (status == 1) {
         return err(Error::new(plugin_invalid_argument_message(format("max_len must be in 1..{}", 16777216,))));
     }
-    let buf = backend::alloc_zero(max_len);
-    if (buf == 0) {
+    if (status == 2) {
         return err(Error::new(plugin_out_of_memory_message()));
     }
-    let s = plugin_make_stream(fd);
-    let r = s.read_into(buf, max_len, timeout_ms);
-    match (r) {
-        case ok(got) => {
-            let text = common::buffer_to_string(buf, got);
-            backend::free_mem(buf);
-            return ok(text);
-        }
-        case err(e) => {
-            backend::free_mem(buf);
-            return err(e);
-        }
+    if (status == 3) {
+        return err(Error::new(err_msg));
     }
+    return ok(text);
 }
 
 fn plugin_recv_datagram_payload(fd: Int, max_len: Int, timeout_ms: Int) -> Result<Int, Error> {
@@ -409,6 +427,23 @@ pub fn default_backlog() -> Int {
 /// 单次收发缓冲区上限（16 MiB）。
 pub fn max_buffer_size() -> Int {
     return backend::MAX_BUFFER_SIZE;
+}
+
+/// 分配零初始化的原生缓冲，返回地址；`size <= 0` 或分配失败返回 0。
+/// 调用方负责调用 `buffer_free` 释放；用于配合 `stream_read_text_into` 等零 String 路径。
+pub fn buffer_alloc(size: Int) -> Int {
+    if (size <= 0) {
+        return 0;
+    }
+    return backend::alloc_zero(size);
+}
+
+/// 释放 `buffer_alloc` 分配的原生缓冲（地址为 0 时无操作）。
+pub fn buffer_free(ptr: Int) -> Unit {
+    if (ptr > 0) {
+        backend::free_mem(ptr);
+    }
+    return;
 }
 
 // ---- 导出：工具与错误判定 ----
@@ -544,6 +579,31 @@ pub fn payload_text(handle: Int) -> String {
         return "";
     }
     return common::buffer_to_string(ptr, len);
+}
+
+/// 将载荷句柄内容按 UTF-8 有损解码写入调用方原生缓冲（零 String 路径）：
+/// 非法序列替换为 U+FFFD，返回写入的字节数；空/已释放载荷返回 `ok(0)`。
+/// `dst` 为可写 Int 地址，容量 `dst_cap` 字节不足时返回 invalid argument 错误。
+pub fn payload_text_into(handle: Int, dst: Int, dst_cap: Int) -> Result<Int, Error> {
+    if (handle <= 0) {
+        return ok(0);
+    }
+    let ptr = common::load_ptr(handle, PLUGIN_PAYLOAD_OFF_PTR);
+    let len = common::load_ptr(handle, PLUGIN_PAYLOAD_OFF_LEN);
+    if (ptr == 0 || len <= 0) {
+        return ok(0);
+    }
+    if (dst == 0) {
+        return err(Error::new(plugin_invalid_argument_message("dst must not be zero")));
+    }
+    if (dst_cap <= 0) {
+        return err(Error::new(plugin_invalid_argument_message("dst_cap must be positive")));
+    }
+    let written = common::buffer_decode_utf8(ptr, len, dst, dst_cap);
+    if (written < 0) {
+        return err(Error::new(plugin_invalid_argument_message("dst_cap is too small for decoded text")));
+    }
+    return ok(written);
 }
 
 /// 释放载荷句柄（幂等：释放数据缓冲并保留控制块以便再次读取长度/重复释放）。
@@ -711,6 +771,21 @@ pub fn stream_read_text(handle: Int, max_len: Int) -> Result<String, Error> {
 pub fn stream_read_text_timeout(handle: Int, max_len: Int, timeout_ms: Int) -> Result<String, Error> {
     let fd = plugin_handle_fd(handle, PLUGIN_KIND_STREAM, "tcp stream")?;
     return plugin_read_text(fd, max_len, timeout_ms);
+}
+
+/// 读取 TCP 文本到调用方原生缓冲（零 String 路径）：最多 max_len 字节按 UTF-8 有损解码
+/// （非法序列替换为 U+FFFD）写入 `dst`（可写 Int 地址，容量 `dst_cap` 字节），返回写入的字节数。
+/// `timeout_ms < 0` 表示无限阻塞；`dst_cap` 建议 >= 3 * max_len（非法字节最坏三倍扩张）。
+pub fn stream_read_text_into(handle: Int, max_len: Int, timeout_ms: Int, dst: Int, dst_cap: Int,) -> Result<Int, Error> {
+    let fd = plugin_handle_fd(handle, PLUGIN_KIND_STREAM, "tcp stream")?;
+    if (dst == 0) {
+        return err(Error::new(plugin_invalid_argument_message("dst must not be zero")));
+    }
+    if (dst_cap <= 0) {
+        return err(Error::new(plugin_invalid_argument_message("dst_cap must be positive")));
+    }
+    let s = plugin_make_stream(fd);
+    return s.read_text_into(dst, dst_cap, max_len, timeout_ms);
 }
 
 /// 阻塞发送一次，返回实际发送字节数。

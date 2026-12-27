@@ -8,6 +8,29 @@
 - **Socket 选项**：`SO_REUSEADDR`、`TCP_NODELAY`、`SO_KEEPALIVE`、`SO_BROADCAST`、非阻塞切换
 - **统一错误处理**：所有接口返回 `Result<T, Error>`，错误消息带类别前缀，并提供 `is_timeout` 等判定函数
 
+## 内存与释放优化（0.1.2）
+
+报告 `tailor-server/output/memory/memory-leak-report-root-path-0.1.2-recheck.md` 复测指出：在 0.1.1 消除数组扩容链后，读链路仍残留 `stream_read_text_timeout` 约 225–270 B 固定 + 1.20–1.36 B/请求字节，来源为 `buffer_to_string` 逐字符 `format` / `chunk` 拼接并跨插件边界返回 String；另 tessc 0.6.16 下含提前 `return` 的函数内 String 局部变量/重赋值得不到回收。本插件 0.1.2 继续优化：
+
+- **解码分组化**：`common::buffer_to_string` / `common::bytes_to_string` 改为每 8 个码点一次 `format` 批量生成、按 128 码点聚合 `chunk` 后拼入结果串，减少逐字符 `format` 与 `+` 产生的中间 String 数量与整串复制量；UTF-8 非法序列替换 U+FFFD 的语义不变。
+- **原生缓冲有损解码**：`common::buffer_decode_utf8(src, src_len, dst, dst_cap)` 把原生缓冲按 UTF-8 有损解码直接写入调用方原生缓冲（容量不足返回 `-1`），成功路径不分配任何 String。
+- **零 String 文本读导出**（新增，既有导出签名不变）：
+  - `buffer_alloc(size) -> Int` / `buffer_free(ptr) -> Unit`：分配 / 释放调用方原生缓冲（经插件 ABI 调用分别返回 `Result<Int, Error>` / `Result<Unit, Error>`，`buffer_alloc` 分配失败返回 `ok(0)`）；
+  - `stream_read_text_into(handle, max_len, timeout_ms, dst, dst_cap) -> Result<Int, Error>`：读取 TCP 文本并按 UTF-8 有损解码写入调用方原生缓冲，返回写入字节数；`dst_cap` 建议 `>= 3 * max_len`（非法字节最坏三倍扩张）；
+  - `payload_text_into(handle, dst, dst_cap) -> Result<Int, Error>`：载荷句柄文本零 String 解码写入调用方原生缓冲。
+  调用方自行将原生缓冲字节解码为 String（宿主侧 String 临时值可被 MIR 回收），即可把跨插件边界的 String 副本降为零。典型用法：
+
+```tess
+let cap = 8192 * 3;
+let buf = tess_net::buffer_alloc(cap)?;
+let n = tess_net::stream_read_text_into(stream, 8192, 30000, buf, cap)?;
+// 调用方自建 String（如按 UTF-8 解码 buf 中 n 个字节）
+tess_net::buffer_free(buf)?;
+```
+
+- **释放友好结构**：`plugin_read_text` 改为单出口，避免提前 `return` 影响局部 String 回收；源码 API 新增 `TcpStream.read_text_into(dst, dst_cap, max_len, timeout_ms)`（`win.tess` / `posix.tess` 双后端一致）。
+- **工具链建议**：建议宿主使用 tessc 0.6.18+ 构建（包含 String 返回所有权归一与提前 `return` 不污染重赋值释放的修复；报告基线为 0.6.16）。
+
 ## 内存与释放优化（0.1.1）
 
 报告 `tailor-server/output/memory/memory-leak-report-root-path.md` 指出：插件边界逐字节 `push` 构造 `[UInt8]` 会按容量 2 的幂翻档遗留旧缓冲，逐字符字符串拼接与多余的插件调用会放大泄漏。本插件 0.1.1 完成插件侧低分配与释放改造：
@@ -32,17 +55,17 @@ src/net/
 deploy/
   build.ps1          打包脚本：仅组织参数并调用 tessc build 编译 .tlb 专用库
 dist/
-  tess.net.0.1.1.tlb 插件专用库（按版本号命名；根 tess.toml [plugins.tess_net] 引用，由 build.ps1 编译；不纳入 Git）
+  tess.net.0.1.2.tlb 插件专用库（按版本号命名；根 tess.toml [plugins.tess_net] 引用，由 build.ps1 编译；不纳入 Git）
 tests/
   net_win_test.tess       Windows 后端源码 API 测试（tessc test）
   net_posix_test.tess     POSIX 后端源码 API 测试（需在 Linux x86-64 上运行）
   net_plugin_smoke.tess   L2 插件导出层冒烟校验程序（tessc run）
 examples/
-  tess.toml           独立示例项目清单（[package]/[build]/[plugins.tess_net]，tlb 引用同目录 tess.net.0.1.1.tlb）
+  tess.toml           独立示例项目清单（[package]/[build]/[plugins.tess_net]，tlb 引用同目录 tess.net.0.1.2.tlb）
   build.ps1           示例构建脚本：校验清单引用的 .tlb 后调用 tessc build 产出独立可执行文件（默认 dist/tess_net_examples.exe）
   src/main.tess       单入口示例宿主（子命令：tcp-server / tcp-client / udp-echo）
   README.md           示例项目运行说明
-  tess.net.0.1.1.tlb  示例项目引用的插件专用库（按宿主平台构建，deploy/build.ps1 -OutputDir examples 产出；不纳入 Git）
+  tess.net.0.1.2.tlb  示例项目引用的插件专用库（按宿主平台构建，deploy/build.ps1 -OutputDir examples 产出；不纳入 Git）
 ```
 
 ## 平台、L2 插件包与导入方式
@@ -60,11 +83,11 @@ Tess 的 `extern "库名"` 是编译期静态绑定（Windows 为 `ws2_32.dll`�
 
 ```toml
 [plugins.tess_net]
-tlb = "dist/tess.net.0.1.1.tlb"   # v0.6.7 插件专用库引用（相对清单目录，不得含 ..）
+tlb = "dist/tess.net.0.1.2.tlb"   # v0.6.7 插件专用库引用（相对清单目录，不得含 ..）
 ```
 
 宿主源码写 `import plugin::tess_net;`，按扁平导出 API 调用（所有调用返回 `Result<T, Error>`，用 `?` 取值）。
-`tlb` 路径不得包含 `..`，因此示例项目在 `examples/` 下维护独立清单 `examples/tess.toml`，引用同目录的 `tess.net.0.1.1.tlb`
+`tlb` 路径不得包含 `..`，因此示例项目在 `examples/` 下维护独立清单 `examples/tess.toml`，引用同目录的 `tess.net.0.1.2.tlb`
 （由 `deploy/build.ps1 -OutputDir examples` 产出或从 `dist/` 复制），在 `examples` 目录下运行示例。
 L2 插件默认 `[build] plugin-mode = "static"`，会把 `.tlb` 中的插件源码解包并直接编入宿主可执行文件（无需再写 `source`/`abi`）；
 `[plugins.<别名>]` 已移除 `path` 字段（v0.6.7 出现即报 `E9004`）。
@@ -92,7 +115,7 @@ import "src/net/posix.tess" as net;  // Linux x86-64
 `deploy/build.ps1` 在 Windows 环境（PowerShell 5.1 / PowerShell 7+，其它平台可用 pwsh）执行打包：
 
 ```powershell
-# 编译 dist/tess.net.<版本号>.tlb（当前版本 0.1.1）
+# 编译 dist/tess.net.<版本号>.tlb（当前版本 0.1.2）
 powershell -File deploy/build.ps1
 
 # 可选参数（目录相对仓库根或绝对路径；平台默认按宿主 OS 自动选择 win / posix）
@@ -103,13 +126,13 @@ powershell -File deploy/build.ps1 -SourceDir src/net -OutputDir dist -Platform w
 
 | 路径 | 说明 |
 | --- | --- |
-| `dist/tess.net.0.1.1.tlb` | 插件专用库（按 `[package].version` 命名；v0.6.7；含 `tlb.json`、ABI、头文件、`plugin.mb` 与源码），脚本唯一目标产物，位于 git 忽略的 `dist/` |
+| `dist/tess.net.0.1.2.tlb` | 插件专用库（按 `[package].version` 命名；v0.6.7；含 `tlb.json`、ABI、头文件、`plugin.mb` 与源码），脚本唯一目标产物，位于 git 忽略的 `dist/` |
 
 打包脚本处理要点：
 
 - 脚本只做**参数组织与 `tessc` 调用**：校验 `tessc` 在 PATH、`tess.toml` 与源码存在，从 `tess.toml` 的 `[package].version`
   读取版本号，自动创建输出目录并清理同名旧 `.tlb`，在仓库根目录执行
-  `tessc build --plugin-mode=dynamic -o dist/tess.net.0.1.1.tlb src/net/tess.net.tess`，输出平台、版本、`.tlb` 路径与字节大小；
+  `tessc build --plugin-mode=dynamic -o dist/tess.net.0.1.2.tlb src/net/tess.net.tess`，输出平台、版本、`.tlb` 路径与字节大小；
 - 不再拷贝 `src/net` 源码、不渲染模板、不生成 `tess.toml`：`src/net/tess.net.tess`、`src/net/common.tess`、
   `src/net/win.tess`、`src/net/posix.tess` 与根 `tess.toml`（`[plugins.tess_net]` 仅写 `tlb = "..."`）均直接维护；
   发布新版本需手工同步 `src/net/tess.net.tess` 的 `package_version`、根 `tess.toml` 的 `[package].version`
@@ -246,6 +269,7 @@ tessc run src/main.tess -- udp-echo
 | `payload_len(handle: Int) -> Int` | 载荷字节长度（释放后为 0） |
 | `payload_bytes(handle: Int) -> [UInt8]` | 读取载荷字节副本（释放后为空数组） |
 | `payload_text(handle: Int) -> String` | 读取载荷并按 UTF-8 解码（释放后为空字符串） |
+| `payload_text_into(handle: Int, dst: Int, dst_cap: Int) -> Result<Int, Error>` | 将载荷内容按 UTF-8 有损解码写入调用方原生缓冲（零 String 路径），返回写入字节数；空/已释放载荷返回 `ok(0)` |
 | `payload_release(handle: Int) -> Unit` | 释放载荷数据缓冲（幂等） |
 
 ### TCP 入口
@@ -331,10 +355,10 @@ tessc run src/main.tess -- udp-echo
 
 - 顶层：`resolve`、`tcp_connect`、`tcp_connect_timeout`、`tcp_listen`、`tcp_listen_with_backlog`、`udp_bind`、`udp_connect`、`addr_to_string`、`string_to_bytes`、`bytes_to_string`、`current_platform`、`is_platform_supported`，签名与上节扁平 API 一致（无句柄/载荷句柄转换）。
 - `TcpListener`：`local_addr()`、`is_closed()`、`set_nonblocking(enabled)`、`accept()`、`accept_timeout(timeout_ms)`、`close()`（需 `var` 绑定）。
-- `TcpStream`：`local_addr()`、`peer_addr()`、`is_closed()`、`read(max_len)`、`read_timeout(max_len, timeout_ms)`、`read_exact(len)`、`read_exact_timeout(len, timeout_ms)`、`read_into(dst, max_len, timeout_ms)`、`read_exact_into(dst, len, timeout_ms)`、`write(&data)`、`write_timeout(&data, timeout_ms)`、`write_all(&data)`、`write_all_timeout(&data, timeout_ms)`、`write_text(&text)`、`write_all_text(&text)`、`read_text(max_len)`、`read_text_timeout(max_len, timeout_ms)`、`shutdown(mode)`、`set_nodelay(enabled)`、`set_keepalive(enabled)`、`set_nonblocking(enabled)`、`close()`。
+- `TcpStream`：`local_addr()`、`peer_addr()`、`is_closed()`、`read(max_len)`、`read_timeout(max_len, timeout_ms)`、`read_exact(len)`、`read_exact_timeout(len, timeout_ms)`、`read_into(dst, max_len, timeout_ms)`、`read_exact_into(dst, len, timeout_ms)`、`read_text_into(dst, dst_cap, max_len, timeout_ms)`、`write(&data)`、`write_timeout(&data, timeout_ms)`、`write_all(&data)`、`write_all_timeout(&data, timeout_ms)`、`write_text(&text)`、`write_all_text(&text)`、`read_text(max_len)`、`read_text_timeout(max_len, timeout_ms)`、`shutdown(mode)`、`set_nodelay(enabled)`、`set_keepalive(enabled)`、`set_nonblocking(enabled)`、`close()`。
 - `UdpSocket`：`local_addr()`、`is_closed()`、`send_to(&data, &host, port)`、`send_to_timeout(&data, &host, port, timeout_ms)`、`recv_from(max_len)`、`recv_from_timeout(max_len, timeout_ms)`、`recv_into(dst, max_len, timeout_ms)`、`recv_from_into(dst, max_len, timeout_ms, from_addr)`、`connect(&host, port)`、`send(&data)`、`send_timeout(&data, timeout_ms)`、`recv(max_len)`、`recv_timeout(max_len, timeout_ms)`、`set_broadcast(enabled)`、`set_reuse_addr(enabled)`、`set_nonblocking(enabled)`、`close()`。
 
-完整测试写法见 `tests/net_win_test.tess`（使用源码 API）。0.1.1 起写/发送/解析/判定方法接收借用参数，字面量需先绑定局部变量再传 `&`；`read_into` / `read_exact_into` / `recv_into` / `recv_from_into` 读写调用方提供的原生缓冲（`Int` 地址，可用 `win`/`posix` 后端的 `alloc_zero` / `free_mem` 分配释放），用于零中间数组的直通路径。
+完整测试写法见 `tests/net_win_test.tess`（使用源码 API）。0.1.1 起写/发送/解析/判定方法接收借用参数，字面量需先绑定局部变量再传 `&`；`read_into` / `read_exact_into` / `recv_into` / `recv_from_into` 读写调用方提供的原生缓冲（`Int` 地址，可用 `win`/`posix` 后端的 `alloc_zero` / `free_mem` 分配释放），用于零中间数组的直通路径；`read_text_into` 与 `common::buffer_decode_utf8` 用于零 String 文本直读（`read_text_into` 将 UTF-8 有损解码结果写入调用方原生缓冲并返回字节数）。
 
 ## 错误处理
 
@@ -408,7 +432,7 @@ match (r) {
 ## 开发与验证
 
 ```bash
-# 编译 .tlb 专用库（dist/tess.net.0.1.1.tlb）
+# 编译 .tlb 专用库（dist/tess.net.0.1.2.tlb）
 powershell -File deploy/build.ps1
 
 # 格式与静态检查（仓库根目录）
@@ -421,7 +445,7 @@ tessc test tests/net_win_test.tess
 # L2 插件导出层冒烟校验（元数据/工具/解析/TCP 回环/UDP 回环）
 tessc run tests/net_plugin_smoke.tess
 
-# 示例端到端（独立示例项目；先确保 examples/tess.net.0.1.1.tlb 已按宿主平台构建，如 deploy/build.ps1 -OutputDir examples）
+# 示例端到端（独立示例项目；先确保 examples/tess.net.0.1.2.tlb 已按宿主平台构建，如 deploy/build.ps1 -OutputDir examples）
 cd examples
 tessc run src/main.tess -- tcp-server 9000
 tessc run src/main.tess -- tcp-client 127.0.0.1 9000 "hello"

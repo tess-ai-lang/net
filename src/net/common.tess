@@ -23,11 +23,21 @@ pub fn string_to_bytes(text: &String) -> [UInt8] {
 
 /// 将字节数组按 UTF-8 解码为字符串；非法字节序列替换为 U+FFFD。
 /// 二进制数据请直接使用 [UInt8]，不要经过本函数。
-/// 每 32 个码点聚合一次再拼入结果串，避免逐码点整串拼接的平方级复制。
+/// 0.1.2 起每 8 个码点批量格式化后再按 128 码点聚合入结果串，减少逐字符
+/// `format` 与 `+` 产生的中间 String 数量与整串复制量。
 pub fn bytes_to_string(bytes: &[UInt8]) -> String {
     var out = "";
     var chunk = "";
     var chunk_len = 0;
+    var c0 = 0;
+    var c1 = 0;
+    var c2 = 0;
+    var c3 = 0;
+    var c4 = 0;
+    var c5 = 0;
+    var c6 = 0;
+    var c7 = 0;
+    var pending = 0;
     let n = bytes.len();
     var i = 0;
     while (i < n) {
@@ -73,16 +83,52 @@ pub fn bytes_to_string(bytes: &[UInt8]) -> String {
         if (cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
             cp = 0xFFFD;
         }
-        chunk = chunk + format("{}", cp as Char);
-        chunk_len += 1;
-        if (chunk_len == 32) {
-            out = out + chunk;
-            chunk = "";
-            chunk_len = 0;
+        if (pending == 0) {
+            c0 = cp;
+        } else if (pending == 1) {
+            c1 = cp;
+        } else if (pending == 2) {
+            c2 = cp;
+        } else if (pending == 3) {
+            c3 = cp;
+        } else if (pending == 4) {
+            c4 = cp;
+        } else if (pending == 5) {
+            c5 = cp;
+        } else if (pending == 6) {
+            c6 = cp;
+        } else {
+            c7 = cp;
+        }
+        pending += 1;
+        if (pending == 8) {
+            chunk = chunk + format("{}{}{}{}{}{}{}{}", c0 as Char, c1 as Char, c2 as Char, c3 as Char, c4 as Char, c5 as Char, c6 as Char, c7 as Char,);
+            chunk_len += 8;
+            pending = 0;
+            if (chunk_len >= 128) {
+                out = out + chunk;
+                chunk = "";
+                chunk_len = 0;
+            }
         }
         i += need;
     }
-    if (chunk_len > 0) {
+    if (pending == 1) {
+        chunk = chunk + format("{}", c0 as Char);
+    } else if (pending == 2) {
+        chunk = chunk + format("{}{}", c0 as Char, c1 as Char);
+    } else if (pending == 3) {
+        chunk = chunk + format("{}{}{}", c0 as Char, c1 as Char, c2 as Char);
+    } else if (pending == 4) {
+        chunk = chunk + format("{}{}{}{}", c0 as Char, c1 as Char, c2 as Char, c3 as Char);
+    } else if (pending == 5) {
+        chunk = chunk + format("{}{}{}{}{}", c0 as Char, c1 as Char, c2 as Char, c3 as Char, c4 as Char);
+    } else if (pending == 6) {
+        chunk = chunk + format("{}{}{}{}{}{}", c0 as Char, c1 as Char, c2 as Char, c3 as Char, c4 as Char, c5 as Char);
+    } else if (pending == 7) {
+        chunk = chunk + format("{}{}{}{}{}{}{}", c0 as Char, c1 as Char, c2 as Char, c3 as Char, c4 as Char, c5 as Char, c6 as Char);
+    }
+    if (chunk.len() > 0) {
         out = out + chunk;
     }
     return out;
@@ -93,6 +139,15 @@ pub fn buffer_to_string(buffer: Int, length: Int) -> String {
     var out = "";
     var chunk = "";
     var chunk_len = 0;
+    var c0 = 0;
+    var c1 = 0;
+    var c2 = 0;
+    var c3 = 0;
+    var c4 = 0;
+    var c5 = 0;
+    var c6 = 0;
+    var c7 = 0;
+    var pending = 0;
     let n = length;
     var i = 0;
     while (i < n) {
@@ -138,19 +193,141 @@ pub fn buffer_to_string(buffer: Int, length: Int) -> String {
         if (cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
             cp = 0xFFFD;
         }
-        chunk = chunk + format("{}", cp as Char);
-        chunk_len += 1;
-        if (chunk_len == 32) {
-            out = out + chunk;
-            chunk = "";
-            chunk_len = 0;
+        if (pending == 0) {
+            c0 = cp;
+        } else if (pending == 1) {
+            c1 = cp;
+        } else if (pending == 2) {
+            c2 = cp;
+        } else if (pending == 3) {
+            c3 = cp;
+        } else if (pending == 4) {
+            c4 = cp;
+        } else if (pending == 5) {
+            c5 = cp;
+        } else if (pending == 6) {
+            c6 = cp;
+        } else {
+            c7 = cp;
+        }
+        pending += 1;
+        if (pending == 8) {
+            chunk = chunk + format("{}{}{}{}{}{}{}{}", c0 as Char, c1 as Char, c2 as Char, c3 as Char, c4 as Char, c5 as Char, c6 as Char, c7 as Char,);
+            chunk_len += 8;
+            pending = 0;
+            if (chunk_len >= 128) {
+                out = out + chunk;
+                chunk = "";
+                chunk_len = 0;
+            }
         }
         i += need;
     }
-    if (chunk_len > 0) {
+    if (pending == 1) {
+        chunk = chunk + format("{}", c0 as Char);
+    } else if (pending == 2) {
+        chunk = chunk + format("{}{}", c0 as Char, c1 as Char);
+    } else if (pending == 3) {
+        chunk = chunk + format("{}{}{}", c0 as Char, c1 as Char, c2 as Char);
+    } else if (pending == 4) {
+        chunk = chunk + format("{}{}{}{}", c0 as Char, c1 as Char, c2 as Char, c3 as Char);
+    } else if (pending == 5) {
+        chunk = chunk + format("{}{}{}{}{}", c0 as Char, c1 as Char, c2 as Char, c3 as Char, c4 as Char);
+    } else if (pending == 6) {
+        chunk = chunk + format("{}{}{}{}{}{}", c0 as Char, c1 as Char, c2 as Char, c3 as Char, c4 as Char, c5 as Char);
+    } else if (pending == 7) {
+        chunk = chunk + format("{}{}{}{}{}{}{}", c0 as Char, c1 as Char, c2 as Char, c3 as Char, c4 as Char, c5 as Char, c6 as Char);
+    }
+    if (chunk.len() > 0) {
         out = out + chunk;
     }
     return out;
+}
+
+/// 将原生缓冲区中的 `src_len` 个字节按 UTF-8 有损解码（非法序列替换为 U+FFFD）
+/// 写入调用方原生缓冲区 `dst`（容量 `dst_cap` 字节），返回写入的字节数。
+/// 目标容量不足时返回 `-1`（此时不保证 `dst` 内容完整，调用方应丢弃结果）。
+/// 全流程只读写原生内存，不分配任何 String，供插件零 String 读路径使用。
+pub fn buffer_decode_utf8(src: Int, src_len: Int, dst: Int, dst_cap: Int) -> Int {
+    var written = 0;
+    var i = 0;
+    while (i < src_len) {
+        let b0 = load_u8_at(src, i);
+        var need = 1;
+        var cp = b0;
+        if (b0 < 0x80) {
+            need = 1;
+            cp = b0;
+        } else if (b0 >= 0xF0 && b0 <= 0xF7) {
+            need = 4;
+            cp = b0 & 0x07;
+        } else if (b0 >= 0xE0) {
+            need = 3;
+            cp = b0 & 0x0F;
+        } else if (b0 >= 0xC0) {
+            need = 2;
+            cp = b0 & 0x1F;
+        } else {
+            need = 1;
+            cp = 0xFFFD;
+        }
+        var valid = true;
+        if (i + need > src_len) {
+            valid = false;
+        }
+        if (valid && need > 1) {
+            var k = 1;
+            while (k < need) {
+                let bx = load_u8_at(src, i + k);
+                if ((bx & 0xC0) != 0x80) {
+                    valid = false;
+                    break;
+                }
+                cp = (cp << 6) | (bx & 0x3F);
+                k += 1;
+            }
+        }
+        if (!valid) {
+            need = 1;
+            cp = 0xFFFD;
+        }
+        if (cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
+            cp = 0xFFFD;
+        }
+        if (cp < 0x80) {
+            if (written + 1 > dst_cap) {
+                return -1;
+            }
+            store_u8_at(dst, written, cp);
+            written += 1;
+        } else if (cp < 0x800) {
+            if (written + 2 > dst_cap) {
+                return -1;
+            }
+            store_u8_at(dst, written, 0xC0 | (cp >> 6));
+            store_u8_at(dst, written + 1, 0x80 | (cp & 0x3F));
+            written += 2;
+        } else if (cp < 0x10000) {
+            if (written + 3 > dst_cap) {
+                return -1;
+            }
+            store_u8_at(dst, written, 0xE0 | (cp >> 12));
+            store_u8_at(dst, written + 1, 0x80 | ((cp >> 6) & 0x3F));
+            store_u8_at(dst, written + 2, 0x80 | (cp & 0x3F));
+            written += 3;
+        } else {
+            if (written + 4 > dst_cap) {
+                return -1;
+            }
+            store_u8_at(dst, written, 0xF0 | (cp >> 18));
+            store_u8_at(dst, written + 1, 0x80 | ((cp >> 12) & 0x3F));
+            store_u8_at(dst, written + 2, 0x80 | ((cp >> 6) & 0x3F));
+            store_u8_at(dst, written + 3, 0x80 | (cp & 0x3F));
+            written += 4;
+        }
+        i += need;
+    }
+    return written;
 }
 
 /// 读取原生内存中的一个无符号字节。

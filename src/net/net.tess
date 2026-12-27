@@ -284,6 +284,12 @@ impl TcpStream {
         return self.inner.read_exact_into(dst, len, timeout_ms);
     }
 
+    /// 读取并解码为 UTF-8 文本写入原生缓冲区（`dst` 为可写 Int 地址，容量 `dst_cap` 字节），
+    /// 返回写入字节数；非法字节序列替换为 U+FFFD，`dst_cap` 不足返回 `invalid argument:` 错误。
+    pub fn read_text_into(self: &Self, dst: Int, dst_cap: Int, max_len: Int, timeout_ms: Int,) -> Result<Int, Error> {
+        return self.inner.read_text_into(dst, dst_cap, max_len, timeout_ms);
+    }
+
     /// 阻塞发送一次，返回实际发送字节数。
     pub fn write(self: &Self, data: &[UInt8]) -> Result<Int, Error> {
         return self.inner.write(data);

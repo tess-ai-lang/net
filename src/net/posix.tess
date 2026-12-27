@@ -1560,6 +1560,43 @@ impl TcpStream {
         return recv_exact_into_impl(self.handle, dst, len, timeout_ms);
     }
 
+    /// 读取并解码为 UTF-8 文本写入原生缓冲区（`dst` 为可写 Int 地址，容量 `dst_cap` 字节），
+    /// 返回写入的字节数；非法字节序列替换为 U+FFFD，`dst_cap` 不足返回 invalid argument 错误。
+    /// `timeout_ms < 0` 表示阻塞无限；全流程不分配任何 String。
+    pub fn read_text_into(self: &Self, dst: Int, dst_cap: Int, max_len: Int, timeout_ms: Int,) -> Result<Int, Error> {
+        if (self.handle < 0) {
+            return err(Error::new(closed_message("stream")));
+        }
+        if (max_len <= 0 || max_len > MAX_BUFFER_SIZE) {
+            return err(Error::new(invalid_argument_message(format("max_len must be in 1..{}", 16777216,))));
+        }
+        if (dst == 0) {
+            return err(Error::new(invalid_argument_message("dst must not be zero")));
+        }
+        if (dst_cap <= 0) {
+            return err(Error::new(invalid_argument_message("dst_cap must be positive")));
+        }
+        let raw = alloc_zero(max_len);
+        if (raw == 0) {
+            return err(Error::new(out_of_memory_message()));
+        }
+        let r = recv_stream_into_impl(self.handle, raw, max_len, timeout_ms);
+        match (r) {
+            case ok(got) => {
+                let written = common::buffer_decode_utf8(raw, got, dst, dst_cap);
+                free_mem(raw);
+                if (written < 0) {
+                    return err(Error::new(invalid_argument_message("dst_cap is too small for decoded text")));
+                }
+                return ok(written);
+            }
+            case err(e) => {
+                free_mem(raw);
+                return err(e);
+            }
+        }
+    }
+
     /// 阻塞发送，返回实际发送的字节数（可能小于 data.len()）。
     pub fn write(self: &Self, data: &[UInt8]) -> Result<Int, Error> {
         return self.write_timeout(data, -1);
