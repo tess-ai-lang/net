@@ -14,6 +14,8 @@
 // - 0.1.2 起新增零 String 文本读导出：buffer_alloc / buffer_free 管理调用方原生缓冲，
 //   stream_read_text_into / payload_text_into 将 UTF-8 文本直接解码写入原生缓冲，
 //   成功路径不构造任何 String，避免跨插件边界的 String 残留。
+// - 0.1.3 起 stream_close / listener_close / udp_close 在关闭底层套接字后释放句柄控制块
+//   （backend::free_mem，消除 40 B/连接的原生堆残留）；关闭后句柄失效，不得再使用。
 
 import "common.tess" as common;
 import "win.tess" as backend;
@@ -27,7 +29,7 @@ pub fn package_name() -> String {
 
 /// 组件包版本（本文件内直接维护）。
 pub fn package_version() -> String {
-    return "0.1.2";
+    return "0.1.3";
 }
 
 /// 组件包目标平台（本文件内直接维护）。
@@ -92,11 +94,11 @@ fn plugin_handle_fd(handle: Int, kind: Int, label: String) -> Result<Int, Error>
     return ok(fd);
 }
 
-fn plugin_mark_closed(handle: Int) -> Unit {
-    if (handle > 0) {
-        common::store_ptr(handle, PLUGIN_HANDLE_OFF_FD, -1);
+fn plugin_handle_matches(handle: Int, kind: Int) -> Bool {
+    if (handle <= 0) {
+        return false;
     }
-    return;
+    return common::load_ptr(handle, PLUGIN_HANDLE_OFF_KIND) == kind;
 }
 
 fn plugin_is_closed(handle: Int, kind: Int) -> Bool {
@@ -690,15 +692,17 @@ pub fn listener_accept_timeout(handle: Int, timeout_ms: Int) -> Result<Int, Erro
     return plugin_map_stream(stream);
 }
 
-/// 关闭监听器（幂等）。
+/// 关闭监听器并释放句柄控制块（调用后句柄失效，不可再次使用）。
 pub fn listener_close(handle: Int) -> Unit {
-    if (plugin_is_closed(handle, PLUGIN_KIND_LISTENER)) {
+    if (!plugin_handle_matches(handle, PLUGIN_KIND_LISTENER)) {
         return;
     }
     let fd = common::load_ptr(handle, PLUGIN_HANDLE_OFF_FD);
-    var l = plugin_make_listener(fd);
-    l.close();
-    plugin_mark_closed(handle);
+    if (fd >= 0) {
+        var l = plugin_make_listener(fd);
+        l.close();
+    }
+    backend::free_mem(handle);
     return;
 }
 
@@ -867,15 +871,17 @@ pub fn stream_set_nonblocking(handle: Int, enabled: Bool) -> Result<Unit, Error>
     return s.set_nonblocking(enabled);
 }
 
-/// 关闭连接（幂等）。
+/// 关闭连接并释放句柄控制块（调用后句柄失效，不可再次使用）。
 pub fn stream_close(handle: Int) -> Unit {
-    if (plugin_is_closed(handle, PLUGIN_KIND_STREAM)) {
+    if (!plugin_handle_matches(handle, PLUGIN_KIND_STREAM)) {
         return;
     }
     let fd = common::load_ptr(handle, PLUGIN_HANDLE_OFF_FD);
-    var s = plugin_make_stream(fd);
-    s.close();
-    plugin_mark_closed(handle);
+    if (fd >= 0) {
+        var s = plugin_make_stream(fd);
+        s.close();
+    }
+    backend::free_mem(handle);
     return;
 }
 
@@ -1024,20 +1030,20 @@ pub fn udp_set_nonblocking(handle: Int, enabled: Bool) -> Result<Unit, Error> {
     return u.set_nonblocking(enabled);
 }
 
-/// 关闭 UDP 套接字（幂等）。
+/// 关闭 UDP 套接字并释放句柄控制块（调用后句柄失效，不可再次使用）。
 pub fn udp_close(handle: Int) -> Unit {
-    if (plugin_is_closed(handle, PLUGIN_KIND_UDP)) {
+    if (!plugin_handle_matches(handle, PLUGIN_KIND_UDP)) {
         return;
     }
     let fd = common::load_ptr(handle, PLUGIN_HANDLE_OFF_FD);
-    var u = plugin_make_udp(fd);
-    u.close();
-    plugin_mark_closed(handle);
+    if (fd >= 0) {
+        var u = plugin_make_udp(fd);
+        u.close();
+    }
     let from_ptr = common::load_ptr(handle, PLUGIN_HANDLE_OFF_FROM_PTR);
     if (from_ptr != 0) {
         backend::free_mem(from_ptr);
-        common::store_ptr(handle, PLUGIN_HANDLE_OFF_FROM_PTR, 0);
-        common::store_ptr(handle, PLUGIN_HANDLE_OFF_FROM_LEN, 0);
     }
+    backend::free_mem(handle);
     return;
 }

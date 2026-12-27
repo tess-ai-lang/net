@@ -8,6 +8,14 @@
 - **Socket 选项**：`SO_REUSEADDR`、`TCP_NODELAY`、`SO_KEEPALIVE`、`SO_BROADCAST`、非阻塞切换
 - **统一错误处理**：所有接口返回 `Result<T, Error>`，错误消息带类别前缀，并提供 `is_timeout` 等判定函数
 
+## 内存与释放优化（0.1.3）
+
+报告 `tailor-server/output/memory/memory-leak-report-root-path-0.1.3.md` 指出：在当前请求链路中，归属于 `tess_net` 的固定残留主要是**流句柄控制块原生堆泄漏** —— `listener_accept` 等每次连接经 `plugin_alloc_handle` 分配 40 B 控制块，`stream_close` 只写回 `fd = -1` 从不 `free_mem`，导致每连接固定泄漏 40 B（空闲不回落）。本插件 0.1.3 优化：
+
+- **关闭即释放控制块**：`stream_close` / `listener_close` / `udp_close` 在关闭底层套接字（UDP 同时释放上次来源地址缓冲）后调用 `backend::free_mem(handle)` 释放句柄控制块，消除 40 B/连接的原生堆残留；`payload_release` 行为不变（仍仅释放数据缓冲，控制块保留以维持幂等）。
+- **关闭语义（行为变更）**：close 之后句柄失效，不得再调用 `*_is_closed`、重复 close 或以该句柄继续调用其它导出；`*_is_closed` 仅用于存活句柄查询。宿主在 close 后应丢弃句柄（`tess_http` / `tailor-server` 均如此）。
+- **版本同步**：版本号升级到 `0.1.3`（`tess.toml`、`src/net/tess.net.tess`、`examples/tess.toml` 与文档）。
+
 ## 内存与释放优化（0.1.2）
 
 报告 `tailor-server/output/memory/memory-leak-report-root-path-0.1.2-recheck.md` 复测指出：在 0.1.1 消除数组扩容链后，读链路仍残留 `stream_read_text_timeout` 约 225–270 B 固定 + 1.20–1.36 B/请求字节，来源为 `buffer_to_string` 逐字符 `format` / `chunk` 拼接并跨插件边界返回 String；另 tessc 0.6.16 下含提前 `return` 的函数内 String 局部变量/重赋值得不到回收。本插件 0.1.2 继续优化：
@@ -38,7 +46,7 @@ tess_net::buffer_free(buf)?;
 - **读路径原生缓冲直通**：后端新增 `read_into` / `read_exact_into` / `recv_into` / `recv_from_into`，TCP/UDP 接收直接 `recv` 进载荷原生缓冲，不再产生 `[UInt8]` 逐字节 `push` 扩容链与二次复制；错误/超时路径成对释放临时数据缓冲与控制块。
 - **写路径借用直传**：公开写/发送/解析/判定方法参数改为 `&[UInt8]` / `&String` 借用，插件导出层删除 `plugin_copy_bytes` 逐字节复制，由后端一次写入原生缓冲后发送；`write_text*` 直接从字符串字节写入原生缓冲，不再经过 `[UInt8]`。
 - **字符串与判定低分配**：`payload_text`、`udp_last_from_ip` 由原生缓冲直接 UTF-8 解码（`common::buffer_to_string`）；`bytes_to_string` 按 32 码点分块聚合，不再逐字符整串拼接；`is_error_kind` 改字节前缀比较，不再拼接 `kind + ": "`；IPv6 地址格式化与 `resolve` 结果拼接改用 `join_parts` 均衡合并。
-- **释放语义**：`payload_release` / `close` 保持幂等（数据缓冲释放并置空、控制块保留以便重复关闭/释放安全）。
+- **释放语义**：`payload_release` 保持幂等（数据缓冲释放并置空、控制块保留以便重复释放/读取长度）；close 于 0.1.3 起改为关闭即释放控制块（见上）。
 - **兼容性**：插件导出 API（`plugin::tess_net`）的函数签名与返回语义保持不变；源码 API（`src/net/net.tess` 与后端）的写/发送/解析/判定方法改用借用参数，调用处传 `&data` / `&text`（字面量需先绑定局部变量）。
 
 ## 目录结构
@@ -55,17 +63,17 @@ src/net/
 deploy/
   build.ps1          打包脚本：仅组织参数并调用 tessc build 编译 .tlb 专用库
 dist/
-  tess.net.0.1.2.tlb 插件专用库（按版本号命名；根 tess.toml [plugins.tess_net] 引用，由 build.ps1 编译；不纳入 Git）
+  tess.net.0.1.3.tlb 插件专用库（按版本号命名；根 tess.toml [plugins.tess_net] 引用，由 build.ps1 编译；不纳入 Git）
 tests/
   net_win_test.tess       Windows 后端源码 API 测试（tessc test）
   net_posix_test.tess     POSIX 后端源码 API 测试（需在 Linux x86-64 上运行）
   net_plugin_smoke.tess   L2 插件导出层冒烟校验程序（tessc run）
 examples/
-  tess.toml           独立示例项目清单（[package]/[build]/[plugins.tess_net]，tlb 引用同目录 tess.net.0.1.2.tlb）
+  tess.toml           独立示例项目清单（[package]/[build]/[plugins.tess_net]，tlb 引用同目录 tess.net.0.1.3.tlb）
   build.ps1           示例构建脚本：校验清单引用的 .tlb 后调用 tessc build 产出独立可执行文件（默认 dist/tess_net_examples.exe）
   src/main.tess       单入口示例宿主（子命令：tcp-server / tcp-client / udp-echo）
   README.md           示例项目运行说明
-  tess.net.0.1.2.tlb  示例项目引用的插件专用库（按宿主平台构建，deploy/build.ps1 -OutputDir examples 产出；不纳入 Git）
+  tess.net.0.1.3.tlb  示例项目引用的插件专用库（按宿主平台构建，deploy/build.ps1 -OutputDir examples 产出；不纳入 Git）
 ```
 
 ## 平台、L2 插件包与导入方式
@@ -83,11 +91,11 @@ Tess 的 `extern "库名"` 是编译期静态绑定（Windows 为 `ws2_32.dll`�
 
 ```toml
 [plugins.tess_net]
-tlb = "dist/tess.net.0.1.2.tlb"   # v0.6.7 插件专用库引用（相对清单目录，不得含 ..）
+tlb = "dist/tess.net.0.1.3.tlb"   # v0.6.7 插件专用库引用（相对清单目录，不得含 ..）
 ```
 
 宿主源码写 `import plugin::tess_net;`，按扁平导出 API 调用（所有调用返回 `Result<T, Error>`，用 `?` 取值）。
-`tlb` 路径不得包含 `..`，因此示例项目在 `examples/` 下维护独立清单 `examples/tess.toml`，引用同目录的 `tess.net.0.1.2.tlb`
+`tlb` 路径不得包含 `..`，因此示例项目在 `examples/` 下维护独立清单 `examples/tess.toml`，引用同目录的 `tess.net.0.1.3.tlb`
 （由 `deploy/build.ps1 -OutputDir examples` 产出或从 `dist/` 复制），在 `examples` 目录下运行示例。
 L2 插件默认 `[build] plugin-mode = "static"`，会把 `.tlb` 中的插件源码解包并直接编入宿主可执行文件（无需再写 `source`/`abi`）；
 `[plugins.<别名>]` 已移除 `path` 字段（v0.6.7 出现即报 `E9004`）。
@@ -115,7 +123,7 @@ import "src/net/posix.tess" as net;  // Linux x86-64
 `deploy/build.ps1` 在 Windows 环境（PowerShell 5.1 / PowerShell 7+，其它平台可用 pwsh）执行打包：
 
 ```powershell
-# 编译 dist/tess.net.<版本号>.tlb（当前版本 0.1.2）
+# 编译 dist/tess.net.<版本号>.tlb（当前版本 0.1.3）
 powershell -File deploy/build.ps1
 
 # 可选参数（目录相对仓库根或绝对路径；平台默认按宿主 OS 自动选择 win / posix）
@@ -126,13 +134,13 @@ powershell -File deploy/build.ps1 -SourceDir src/net -OutputDir dist -Platform w
 
 | 路径 | 说明 |
 | --- | --- |
-| `dist/tess.net.0.1.2.tlb` | 插件专用库（按 `[package].version` 命名；v0.6.7；含 `tlb.json`、ABI、头文件、`plugin.mb` 与源码），脚本唯一目标产物，位于 git 忽略的 `dist/` |
+| `dist/tess.net.0.1.3.tlb` | 插件专用库（按 `[package].version` 命名；v0.6.7；含 `tlb.json`、ABI、头文件、`plugin.mb` 与源码），脚本唯一目标产物，位于 git 忽略的 `dist/` |
 
 打包脚本处理要点：
 
 - 脚本只做**参数组织与 `tessc` 调用**：校验 `tessc` 在 PATH、`tess.toml` 与源码存在，从 `tess.toml` 的 `[package].version`
   读取版本号，自动创建输出目录并清理同名旧 `.tlb`，在仓库根目录执行
-  `tessc build --plugin-mode=dynamic -o dist/tess.net.0.1.2.tlb src/net/tess.net.tess`，输出平台、版本、`.tlb` 路径与字节大小；
+  `tessc build --plugin-mode=dynamic -o dist/tess.net.0.1.3.tlb src/net/tess.net.tess`，输出平台、版本、`.tlb` 路径与字节大小；
 - 不再拷贝 `src/net` 源码、不渲染模板、不生成 `tess.toml`：`src/net/tess.net.tess`、`src/net/common.tess`、
   `src/net/win.tess`、`src/net/posix.tess` 与根 `tess.toml`（`[plugins.tess_net]` 仅写 `tlb = "..."`）均直接维护；
   发布新版本需手工同步 `src/net/tess.net.tess` 的 `package_version`、根 `tess.toml` 的 `[package].version`
@@ -287,11 +295,11 @@ tessc run src/main.tess -- udp-echo
 | --- | --- |
 | `listener_local_addr(handle: Int) -> Result<String, Error>` | 实际监听地址（`ip:port`，端口 0 时为系统分配端口） |
 | `listener_local_port(handle: Int) -> Result<Int, Error>` | 实际监听端口 |
-| `listener_is_closed(handle: Int) -> Bool` | 是否已关闭 |
+| `listener_is_closed(handle: Int) -> Bool` | 是否已关闭（仅对存活句柄有效；close 后句柄已释放） |
 | `listener_set_nonblocking(handle: Int, enabled: Bool) -> Result<Unit, Error>` | 设置非阻塞模式 |
 | `listener_accept(handle: Int) -> Result<Int, Error>` | 阻塞接受连接，返回连接句柄 |
 | `listener_accept_timeout(handle: Int, timeout_ms: Int) -> Result<Int, Error>` | 带超时接受连接，返回连接句柄 |
-| `listener_close(handle: Int) -> Unit` | 关闭监听器（幂等） |
+| `listener_close(handle: Int) -> Unit` | 关闭监听器并释放句柄控制块（关闭后句柄失效，不可再次使用） |
 
 ### Stream（连接句柄）
 
@@ -299,7 +307,7 @@ tessc run src/main.tess -- udp-echo
 | --- | --- |
 | `stream_local_addr` / `stream_peer_addr(handle: Int) -> Result<String, Error>` | 本地 / 对端地址（`ip:port`） |
 | `stream_local_port` / `stream_peer_port(handle: Int) -> Result<Int, Error>` | 本地 / 对端端口 |
-| `stream_is_closed(handle: Int) -> Bool` | 是否已关闭 |
+| `stream_is_closed(handle: Int) -> Bool` | 是否已关闭（仅对存活句柄有效；close 后句柄已释放） |
 | `stream_read(handle: Int, max_len: Int) -> Result<Int, Error>` | 阻塞读取最多 `max_len` 字节，返回载荷句柄（空载荷表示对端有序关闭） |
 | `stream_read_timeout(handle: Int, max_len: Int, timeout_ms: Int) -> Result<Int, Error>` | 带超时读取，返回载荷句柄 |
 | `stream_read_exact(handle: Int, len: Int) -> Result<Int, Error>` | 阻塞读取恰好 `len` 字节，返回载荷句柄（对端提前关闭返回 `closed:` 错误） |
@@ -313,7 +321,7 @@ tessc run src/main.tess -- udp-echo
 | `stream_write_all_text(handle: Int, text: &String) -> Result<Unit, Error>` | 发送全部字符串（UTF-8） |
 | `stream_shutdown(handle: Int, mode: Int) -> Result<Unit, Error>` | 半关闭：`0` = Read、`1` = Write、`2` = Both |
 | `stream_set_nodelay` / `stream_set_keepalive` / `stream_set_nonblocking(handle: Int, enabled: Bool) -> Result<Unit, Error>` | 设置 `TCP_NODELAY` / `SO_KEEPALIVE` / 非阻塞模式 |
-| `stream_close(handle: Int) -> Unit` | 关闭连接（幂等） |
+| `stream_close(handle: Int) -> Unit` | 关闭连接并释放句柄控制块（关闭后句柄失效，不可再次使用） |
 
 ### UDP（套接字句柄）
 
@@ -322,7 +330,7 @@ tessc run src/main.tess -- udp-echo
 | `udp_bind(host: &String, port: Int) -> Result<Int, Error>` | 绑定 UDP 端口（`host` 为空或 `"0.0.0.0"` 绑定全部 IPv4 接口；端口 `0` 随机分配） |
 | `udp_connect(host: &String, port: Int) -> Result<Int, Error>` | 创建已连接远端的 UDP 套接字 |
 | `udp_local_addr(handle: Int) -> Result<String, Error>` / `udp_local_port(handle: Int) -> Result<Int, Error>` | 本地绑定地址 / 端口 |
-| `udp_is_closed(handle: Int) -> Bool` | 是否已关闭 |
+| `udp_is_closed(handle: Int) -> Bool` | 是否已关闭（仅对存活句柄有效；close 后句柄已释放） |
 | `udp_send_to(handle: Int, data: &[UInt8], host: &String, port: Int) -> Result<Int, Error>` | 发送数据报到目标地址（每次调用解析目标） |
 | `udp_send_to_timeout(handle: Int, data: &[UInt8], host: &String, port: Int, timeout_ms: Int) -> Result<Int, Error>` | 带超时发送数据报 |
 | `udp_recv_from(handle: Int, max_len: Int) -> Result<Int, Error>` | 阻塞接收数据报，返回载荷句柄并记录来源 |
@@ -332,7 +340,7 @@ tessc run src/main.tess -- udp-echo
 | `udp_send(handle: Int, data: &[UInt8]) -> Result<Int, Error>` / `udp_send_timeout(handle: Int, data: &[UInt8], timeout_ms: Int) -> Result<Int, Error>` | 在已连接套接字上发送 |
 | `udp_recv(handle: Int, max_len: Int) -> Result<Int, Error>` / `udp_recv_timeout(handle: Int, max_len: Int, timeout_ms: Int) -> Result<Int, Error>` | 在已连接套接字上接收，返回载荷句柄 |
 | `udp_set_broadcast` / `udp_set_reuse_addr` / `udp_set_nonblocking(handle: Int, enabled: Bool) -> Result<Unit, Error>` | 设置 `SO_BROADCAST` / `SO_REUSEADDR` / 非阻塞模式 |
-| `udp_close(handle: Int) -> Unit` | 关闭套接字（幂等） |
+| `udp_close(handle: Int) -> Unit` | 关闭套接字并释放句柄控制块（关闭后句柄失效，不可再次使用） |
 
 ## 源码 API 参考（`src/net/net.tess` / 后端直接 import）
 
@@ -407,8 +415,9 @@ match (r) {
 ## 使用注意
 
 1. **显式关闭**：Tess 无析构函数，监听器/连接/UDP 句柄必须在用完后调用 `listener_close` / `stream_close` / `udp_close`；
-   载荷句柄必须调用 `payload_release`。关闭与释放均为幂等操作，关闭后继续使用返回 `closed:` 错误（无操作返回空结果）。
-   控制块保留在原生堆上，重复关闭安全。
+   载荷句柄必须调用 `payload_release`。0.1.3 起 close 会关闭底层套接字并立即释放句柄控制块，**关闭后句柄失效**：
+   不得再调用 `*_is_closed`、重复 close 或继续使用该句柄（源码 API 结构体句柄 close 后继续使用仍返回 `closed:` 错误）。
+   `payload_release` 保持幂等（释放数据缓冲并置空、控制块保留以便重复释放/读取长度）。
 2. **值语义与句柄**：注意源码 API 中结构体按值复制但底层操作系统句柄是同一整数；插件 API 中句柄为指向原生控制块的 `Int`，复制后仍指向同一控制块。
 3. **超时语义**：`timeout_ms < 0` 无限阻塞；`>= 0` 使用 `select`（Windows）/ `poll`（Linux）等待；
    `read_exact_timeout` / `write_all_timeout` 按**整体截止时间**计算剩余超时；`timeout_ms == 0` 为立即超时判定。
@@ -432,7 +441,7 @@ match (r) {
 ## 开发与验证
 
 ```bash
-# 编译 .tlb 专用库（dist/tess.net.0.1.2.tlb）
+# 编译 .tlb 专用库（dist/tess.net.0.1.3.tlb）
 powershell -File deploy/build.ps1
 
 # 格式与静态检查（仓库根目录）
@@ -445,7 +454,7 @@ tessc test tests/net_win_test.tess
 # L2 插件导出层冒烟校验（元数据/工具/解析/TCP 回环/UDP 回环）
 tessc run tests/net_plugin_smoke.tess
 
-# 示例端到端（独立示例项目；先确保 examples/tess.net.0.1.2.tlb 已按宿主平台构建，如 deploy/build.ps1 -OutputDir examples）
+# 示例端到端（独立示例项目；先确保 examples/tess.net.0.1.3.tlb 已按宿主平台构建，如 deploy/build.ps1 -OutputDir examples）
 cd examples
 tessc run src/main.tess -- tcp-server 9000
 tessc run src/main.tess -- tcp-client 127.0.0.1 9000 "hello"
