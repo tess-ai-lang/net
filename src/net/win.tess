@@ -158,6 +158,21 @@ fn invalid_argument_message(detail: String) -> String {
     return common::error_message("invalid argument", detail);
 }
 
+// 将 C int（32 位有符号）返回值还原为有符号 Int。
+// Windows x64 下 32 位返回值只保证 EAX，高 32 位被清零，失败返回的 -1 会变成 4294967295，
+// 若直接按长度/负值判断会把错误当成成功，必须逐处归一化。
+fn sign_extend_i32(value: Int) -> Int {
+    let low = value & 0xFFFFFFFF;
+    if ((low & 0x80000000) != 0) {
+        return low - 0x100000000;
+    }
+    return low;
+}
+
+fn io_bounds_message(context: String, returned: Int, limit: Int) -> String {
+    return common::error_message("socket error", format("{} returned {} bytes for buffer of {} bytes", context, returned, limit));
+}
+
 pub fn alloc_zero(size: Int) -> Int {
     var heap: Int = 0;
     var ptr: Int = 0;
@@ -208,7 +223,7 @@ fn wsa_start() -> Result<Unit, Error> {
     }
     var rc: Int = 0;
     unsafe {
-        rc = WSAStartup(0x0202, data);
+        rc = sign_extend_i32(WSAStartup(0x0202, data));
     };
     free_mem(data);
     if (rc != 0) {
@@ -279,7 +294,7 @@ fn map_error(context: String, code: Int) -> String {
 fn last_wsa_error(context: String) -> String {
     var code: Int = 0;
     unsafe {
-        code = WSAGetLastError();
+        code = sign_extend_i32(WSAGetLastError());
     };
     return map_error(context, code);
 }
@@ -304,20 +319,69 @@ fn select_wait(sock: Int, want_read: Bool, timeout_ms: Int) -> Int {
     var rc: Int = 0;
     if (want_read) {
         unsafe {
-            rc = select(0, fds, 0, 0, tv);
+            rc = sign_extend_i32(select(0, fds, 0, 0, tv));
         };
     } else {
         unsafe {
-            rc = select(0, 0, fds, 0, tv);
+            rc = sign_extend_i32(select(0, 0, fds, 0, tv));
         };
     }
     var os_code: Int = 0;
     if (rc < 0) {
         unsafe {
-            os_code = WSAGetLastError();
+            os_code = sign_extend_i32(WSAGetLastError());
         };
     }
     free_mem(fds);
+    free_mem(tv);
+    if (rc > 0) {
+        return 1;
+    }
+    if (rc == 0) {
+        return 0;
+    }
+    if (os_code > 0) {
+        return 0 - os_code;
+    }
+    return 0 - 1;
+}
+
+// 非阻塞 connect 等待：同时监听 writefds（连接成功/失败均可写）与 exceptfds（连接失败）。
+// Windows 下 connect 被拒绝/立即失败只会让 exceptfds 就绪，只等 writefds 会拖满超时并误报 connect timed out。
+// 返回 1=就绪（需继续读取 SO_ERROR），0=超时，负数=-WSA 错误码。
+fn select_connect_wait(sock: Int, timeout_ms: Int) -> Int {
+    let wfds = alloc_zero(520);
+    let efds = alloc_zero(520);
+    let tv = alloc_zero(8);
+    if (wfds == 0 || efds == 0 || tv == 0) {
+        free_mem(wfds);
+        free_mem(efds);
+        free_mem(tv);
+        return 0 - WSAENOBUFS;
+    }
+    common::store_u32_le(wfds, 0, 1);
+    common::store_ptr(wfds, 8, sock);
+    common::store_u32_le(efds, 0, 1);
+    common::store_ptr(efds, 8, sock);
+    var tv_ptr: Int = tv;
+    if (timeout_ms < 0) {
+        tv_ptr = 0;
+    } else {
+        common::store_u32_le(tv, 0, timeout_ms / 1000);
+        common::store_u32_le(tv, 4, (timeout_ms % 1000) * 1000);
+    }
+    var rc: Int = 0;
+    unsafe {
+        rc = sign_extend_i32(select(0, 0, wfds, efds, tv_ptr));
+    };
+    var os_code: Int = 0;
+    if (rc < 0) {
+        unsafe {
+            os_code = sign_extend_i32(WSAGetLastError());
+        };
+    }
+    free_mem(wfds);
+    free_mem(efds);
     free_mem(tv);
     if (rc > 0) {
         return 1;
@@ -343,7 +407,7 @@ fn set_blocking_mode(sock: Int, blocking: Bool) -> Result<Unit, Error> {
     common::store_u32_le(arg, 0, flag);
     var rc: Int = 0;
     unsafe {
-        rc = ioctlsocket(sock, FIONBIO, arg);
+        rc = sign_extend_i32(ioctlsocket(sock, FIONBIO, arg));
     };
     if (rc != 0) {
         let msg = last_wsa_error("ioctlsocket");
@@ -375,7 +439,7 @@ fn set_bool_option(sock: Int, level: Int, option: Int, enabled: Bool) -> Result<
     common::store_u32_le(buf, 0, value);
     var rc: Int = 0;
     unsafe {
-        rc = setsockopt(sock, level, option, buf, 4);
+        rc = sign_extend_i32(setsockopt(sock, level, option, buf, 4));
     };
     if (rc != 0) {
         let msg = last_wsa_error("setsockopt");
@@ -460,7 +524,7 @@ fn lookup_start(host: String, port: Int, sock_type: Int, passive: Bool, family: 
     common::write_cstr(service, format("{}", port));
     var rc: Int = 0;
     unsafe {
-        rc = getaddrinfo(node, service, hints, out);
+        rc = sign_extend_i32(getaddrinfo(node, service, hints, out));
     };
     if (rc != 0) {
         let msg = map_error("getaddrinfo", rc);
@@ -504,11 +568,11 @@ fn socket_addr_of(sock: Int, peer: Bool) -> Result<SocketAddr, Error> {
     var rc: Int = 0;
     if (peer) {
         unsafe {
-            rc = getpeername(sock, addr, lenbuf);
+            rc = sign_extend_i32(getpeername(sock, addr, lenbuf));
         };
     } else {
         unsafe {
-            rc = getsockname(sock, addr, lenbuf);
+            rc = sign_extend_i32(getsockname(sock, addr, lenbuf));
         };
     }
     if (rc != 0) {
@@ -549,7 +613,7 @@ fn connect_with_timeout(sock: Int, addr_ptr: Int, addr_len: Int, timeout_ms: Int
     if (timeout_ms < 0) {
         var rc: Int = 0;
         unsafe {
-            rc = connect(sock, addr_ptr, addr_len);
+            rc = sign_extend_i32(connect(sock, addr_ptr, addr_len));
         };
         if (rc == 0) {
             return ok(());
@@ -559,7 +623,7 @@ fn connect_with_timeout(sock: Int, addr_ptr: Int, addr_len: Int, timeout_ms: Int
     set_blocking_mode(sock, false)?;
     var rc: Int = 0;
     unsafe {
-        rc = connect(sock, addr_ptr, addr_len);
+        rc = sign_extend_i32(connect(sock, addr_ptr, addr_len));
     };
     if (rc == 0) {
         set_blocking_quiet(sock, true);
@@ -567,14 +631,14 @@ fn connect_with_timeout(sock: Int, addr_ptr: Int, addr_len: Int, timeout_ms: Int
     }
     var code: Int = 0;
     unsafe {
-        code = WSAGetLastError();
+        code = sign_extend_i32(WSAGetLastError());
     };
     if (code != WSAEWOULDBLOCK && code != WSAEINPROGRESS) {
         let msg = map_error("connect", code);
         set_blocking_quiet(sock, true);
         return err(Error::new(msg));
     }
-    let wait = select_wait(sock, false, timeout_ms);
+    let wait = select_connect_wait(sock, timeout_ms);
     if (wait == 0) {
         set_blocking_quiet(sock, true);
         return err(Error::new(common::timeout_message("connect")));
@@ -595,14 +659,14 @@ fn connect_with_timeout(sock: Int, addr_ptr: Int, addr_len: Int, timeout_ms: Int
     common::store_u32_le(lenbuf, 0, 4);
     var grc: Int = 0;
     unsafe {
-        grc = getsockopt(sock, SOL_SOCKET, SO_ERROR, val, lenbuf);
+        grc = sign_extend_i32(getsockopt(sock, SOL_SOCKET, SO_ERROR, val, lenbuf));
     };
     var so_err: Int = 0;
     if (grc == 0) {
         so_err = common::load_u32_le(val, 0);
     } else {
         unsafe {
-            so_err = WSAGetLastError();
+            so_err = sign_extend_i32(WSAGetLastError());
         };
     }
     free_mem(val);
@@ -626,10 +690,13 @@ fn send_buffer_once(sock: Int, buf: Int, len: Int, timeout_ms: Int) -> Result<In
     }
     var sent: Int = 0;
     unsafe {
-        sent = send(sock, buf, len, 0);
+        sent = sign_extend_i32(send(sock, buf, len, 0));
     };
     if (sent < 0) {
         return err(Error::new(last_wsa_error("send")));
+    }
+    if (sent > len) {
+        return err(Error::new(io_bounds_message("send", sent, len)));
     }
     return ok(sent);
 }
@@ -657,10 +724,13 @@ fn send_all_buffer_impl(sock: Int, buf: Int, total: Int, timeout_ms: Int) -> Res
         }
         var sent: Int = 0;
         unsafe {
-            sent = send(sock, buf + offset, total - offset, 0);
+            sent = sign_extend_i32(send(sock, buf + offset, total - offset, 0));
         };
         if (sent < 0) {
             return err(Error::new(last_wsa_error("send")));
+        }
+        if (sent > total - offset) {
+            return err(Error::new(io_bounds_message("send", sent, total - offset)));
         }
         if (sent == 0) {
             return err(Error::new(common::error_message("closed", format("connection closed after {} of {} bytes", offset, total),)));
@@ -749,10 +819,13 @@ fn recv_stream_into_impl(sock: Int, dst: Int, max_len: Int, timeout_ms: Int) -> 
     }
     var got: Int = 0;
     unsafe {
-        got = recv(sock, dst, max_len, 0);
+        got = sign_extend_i32(recv(sock, dst, max_len, 0));
     };
     if (got < 0) {
         return err(Error::new(last_wsa_error("recv")));
+    }
+    if (got > max_len) {
+        return err(Error::new(io_bounds_message("recv", got, max_len)));
     }
     return ok(got);
 }
@@ -802,10 +875,13 @@ fn recv_exact_into_impl(sock: Int, dst: Int, len: Int, timeout_ms: Int) -> Resul
         }
         var got: Int = 0;
         unsafe {
-            got = recv(sock, dst + offset, len - offset, 0);
+            got = sign_extend_i32(recv(sock, dst + offset, len - offset, 0));
         };
         if (got < 0) {
             return err(Error::new(last_wsa_error("recv")));
+        }
+        if (got > len - offset) {
+            return err(Error::new(io_bounds_message("recv", got, len - offset)));
         }
         if (got == 0) {
             return err(Error::new(common::error_message("closed", format("connection closed after {} of {} bytes", offset, len),)));
@@ -848,16 +924,22 @@ fn recv_datagram_into_impl(sock: Int, dst: Int, max_len: Int, timeout_ms: Int, w
     var got: Int = 0;
     if (want_from) {
         unsafe {
-            got = recvfrom(sock, dst, max_len, 0, from_addr, from_len);
+            got = sign_extend_i32(recvfrom(sock, dst, max_len, 0, from_addr, from_len));
         };
     } else {
         unsafe {
-            got = recv(sock, dst, max_len, 0);
+            got = sign_extend_i32(recv(sock, dst, max_len, 0));
         };
     }
     if (got < 0) {
         let ctx = if_from_context(want_from);
         let msg = last_wsa_error(ctx);
+        free_mem(from_len);
+        return err(Error::new(msg));
+    }
+    if (got > max_len) {
+        let ctx = if_from_context(want_from);
+        let msg = io_bounds_message(ctx, got, max_len);
         free_mem(from_len);
         return err(Error::new(msg));
     }
@@ -1007,53 +1089,72 @@ pub fn tcp_connect_timeout(host: &String, port: Int, timeout_ms: Int) -> Result<
                 port: 0
             };
             var pass = 0;
-            while (pass < 2 && !found) {
+            var budget_exhausted = false;
+            var deadline = -1;
+            if (timeout_ms >= 0) {
+                deadline = now_ms() + timeout_ms;
+            }
+            while (pass < 2 && !found && !budget_exhausted) {
                 var want: Int = AF_INET6;
                 if (pass == 0) {
                     want = AF_INET;
                 }
                 var p = lk.head;
-                while (p != 0 && !found) {
+                while (p != 0 && !found && !budget_exhausted) {
                     let fam = common::load_u32_le(p, 4);
                     if (fam == want) {
-                        let addr_ptr = common::load_ptr(p, 32);
-                        let addr_len = common::load_ptr(p, 16);
-                        var sock: Int = 0;
-                        unsafe {
-                            sock = socket(fam, SOCK_STREAM, PROTO_TCP);
-                        };
-                        if (sock < 0) {
-                            last_msg = last_wsa_error("socket");
+                        var attempt_ms = timeout_ms;
+                        if (deadline >= 0) {
+                            let remaining = deadline - now_ms();
+                            if (remaining < 0) {
+                                last_msg = common::timeout_message("connect");
+                                budget_exhausted = true;
+                            } else {
+                                attempt_ms = remaining;
+                            }
+                        }
+                        if (budget_exhausted) {
+                            // 总超时预算已耗尽，不再尝试后续地址
                         } else {
-                            let cr = connect_with_timeout(sock, addr_ptr, addr_len, timeout_ms);
-                            match (cr) {
-                                case ok(_) => {
-                                    let la = socket_local_addr(sock);
-                                    match (la) {
-                                        case ok(laddr) => {
-                                            let pa = socket_peer_addr(sock);
-                                            match (pa) {
-                                                case ok(paddr) => {
-                                                    local_addr = laddr;
-                                                    peer_addr = paddr;
-                                                    stream_handle = sock;
-                                                    found = true;
-                                                }
-                                                case err(e) => {
-                                                    last_msg = e.message;
-                                                    close_socket(sock);
+                            let addr_ptr = common::load_ptr(p, 32);
+                            let addr_len = common::load_ptr(p, 16);
+                            var sock: Int = 0;
+                            unsafe {
+                                sock = socket(fam, SOCK_STREAM, PROTO_TCP);
+                            };
+                            if (sock < 0) {
+                                last_msg = last_wsa_error("socket");
+                            } else {
+                                let cr = connect_with_timeout(sock, addr_ptr, addr_len, attempt_ms);
+                                match (cr) {
+                                    case ok(_) => {
+                                        let la = socket_local_addr(sock);
+                                        match (la) {
+                                            case ok(laddr) => {
+                                                let pa = socket_peer_addr(sock);
+                                                match (pa) {
+                                                    case ok(paddr) => {
+                                                        local_addr = laddr;
+                                                        peer_addr = paddr;
+                                                        stream_handle = sock;
+                                                        found = true;
+                                                    }
+                                                    case err(e) => {
+                                                        last_msg = e.message;
+                                                        close_socket(sock);
+                                                    }
                                                 }
                                             }
-                                        }
-                                        case err(e) => {
-                                            last_msg = e.message;
-                                            close_socket(sock);
+                                            case err(e) => {
+                                                last_msg = e.message;
+                                                close_socket(sock);
+                                            }
                                         }
                                     }
-                                }
-                                case err(e) => {
-                                    last_msg = e.message;
-                                    close_socket(sock);
+                                    case err(e) => {
+                                        last_msg = e.message;
+                                        close_socket(sock);
+                                    }
                                 }
                             }
                         }
@@ -1152,7 +1253,7 @@ pub fn tcp_listen_with_backlog(host: &String, port: Int, backlog: Int,) -> Resul
                             }
                             var brc: Int = 0;
                             unsafe {
-                                brc = bind(sock, addr_ptr, addr_len);
+                                brc = sign_extend_i32(bind(sock, addr_ptr, addr_len));
                             };
                             if (brc != 0) {
                                 last_msg = last_wsa_error("bind");
@@ -1160,7 +1261,7 @@ pub fn tcp_listen_with_backlog(host: &String, port: Int, backlog: Int,) -> Resul
                             } else {
                                 var lrc: Int = 0;
                                 unsafe {
-                                    lrc = listen(sock, backlog);
+                                    lrc = sign_extend_i32(listen(sock, backlog));
                                 };
                                 if (lrc != 0) {
                                     last_msg = last_wsa_error("listen");
@@ -1258,7 +1359,7 @@ pub fn udp_bind(host: &String, port: Int) -> Result<UdpSocket, Error> {
                         } else {
                             var brc: Int = 0;
                             unsafe {
-                                brc = bind(sock, addr_ptr, addr_len);
+                                brc = sign_extend_i32(bind(sock, addr_ptr, addr_len));
                             };
                             if (brc != 0) {
                                 last_msg = last_wsa_error("bind");
@@ -1342,7 +1443,7 @@ pub fn udp_connect(host: &String, port: Int) -> Result<UdpSocket, Error> {
                         } else {
                             var crc: Int = 0;
                             unsafe {
-                                crc = connect(sock, addr_ptr, addr_len);
+                                crc = sign_extend_i32(connect(sock, addr_ptr, addr_len));
                             };
                             if (crc != 0) {
                                 last_msg = last_wsa_error("connect");
@@ -1695,7 +1796,7 @@ impl TcpStream {
         }
         var rc: Int = 0;
         unsafe {
-            rc = shutdown(self.handle, how);
+            rc = sign_extend_i32(shutdown(self.handle, how));
         };
         if (rc != 0) {
             return err(Error::new(last_wsa_error("shutdown")));
@@ -1811,10 +1912,16 @@ impl UdpSocket {
                 let to_len = common::load_ptr(p, 16);
                 var sent: Int = 0;
                 unsafe {
-                    sent = sendto(self.handle, buf, len, 0, to_ptr, to_len);
+                    sent = sign_extend_i32(sendto(self.handle, buf, len, 0, to_ptr, to_len));
                 };
                 if (sent < 0) {
                     let msg = last_wsa_error("sendto");
+                    free_mem(buf);
+                    lk.destroy();
+                    return err(Error::new(msg));
+                }
+                if (sent > len) {
+                    let msg = io_bounds_message("sendto", sent, len);
                     free_mem(buf);
                     lk.destroy();
                     return err(Error::new(msg));
@@ -1885,7 +1992,7 @@ impl UdpSocket {
                 let addr_len = common::load_ptr(p, 16);
                 var rc: Int = 0;
                 unsafe {
-                    rc = connect(self.handle, addr_ptr, addr_len);
+                    rc = sign_extend_i32(connect(self.handle, addr_ptr, addr_len));
                 };
                 if (rc != 0) {
                     let msg = last_wsa_error("connect");

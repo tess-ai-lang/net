@@ -313,13 +313,13 @@ test "tcp connection refused and options" {
     let closed_port = probe.local_addr().port;
     probe.close();
 
-    let r = net::tcp_connect_timeout(&loopback, closed_port, 1500);
+    let r = net::tcp_connect_timeout(&loopback, closed_port, 5000);
     match (r) {
         case ok(_) => {
             panic("connect to closed port should fail");
         }
         case err(e) => {
-            assert(refused_msg(e.message) || timeout_msg(e.message), format("connection refused or timeout: {}", e.message),);
+            assert(refused_msg(e.message), format("connection refused (not timeout): {}", e.message));
         }
     }
 

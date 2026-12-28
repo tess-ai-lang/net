@@ -8,6 +8,16 @@
 - **Socket 选项**：`SO_REUSEADDR`、`TCP_NODELAY`、`SO_KEEPALIVE`、`SO_BROADCAST`、非阻塞切换
 - **统一错误处理**：所有接口返回 `Result<T, Error>`，错误消息带类别前缀，并提供 `is_timeout` 等判定函数
 
+## 超时与静默无输出根因修复（0.1.4）
+
+依据 `tailor/doc/报告/20261229/tailor-search超时与静默无输出根因分析报告.md`：C `int` 返回值在 x64 上只写 EAX、高 32 位清零，`-1` 会变成 `4294967295`（`SSL_read` 由此被当作超长读取触发越界崩溃；`tess_net` 的 `send`/`recv`/`select` 等存在同类风险）；Windows 非阻塞 `connect` 的 `select` 未监听 `exceptfds`，连接被拒也会拖满超时并误报 `timeout: connect timed out`。本插件 0.1.4 修复：
+
+- **32 位返回值符号扩展（双后端）**：`win.tess` / `posix.tess` 新增 `sign_extend_i32`，对所有返回 C `int` 的 extern 调用（`connect`/`bind`/`listen`/`send`/`recv`/`sendto`/`recvfrom`/`setsockopt`/`getsockopt`/`getsockname`/`getpeername`/`ioctl(socket)`/`select`/`poll`/`getaddrinfo`、POSIX 的 `socket`/`accept`/`close`/`shutdown`/`clock_gettime` 等）统一归一化，失败返回值恢复为负的 `-1`/`SOCKET_ERROR`。
+- **防御性长度校验**：`recv*` 要求 `0 <= 返回值 <= 缓冲区大小`，`send*`/`sendto` 要求 `0 <= 返回值 <= 待发长度`，超界返回 `socket error:` 错误，杜绝异常返回值导致的越界读写。
+- **Windows 连接错误分类**：非阻塞 `connect` 等待改为 `select_connect_wait`，同时监听 `writefds` 与 `exceptfds`，就绪后按 `SO_ERROR` 报告真实错误（连接被拒返回 `connection refused:` 而不是等满超时）。
+- **多地址总超时预算**：`tcp_connect_timeout` 按 `timeout_ms` 计算截止时间，多地址/多轮尝试共享剩余预算，预算耗尽以 `timeout: connect timed out` 收束，避免每个地址各等满超时。
+- **版本同步**：版本号升级到 `0.1.4`（`VERSION`、`tess.toml`、`src/net/tess.net.tess`、`examples/tess.toml` 与文档）；测试 `tcp connection refused` 改为严格断言 `connection refused` 类错误。
+
 ## 内存与释放优化（0.1.3）
 
 报告 `tailor-server/output/memory/memory-leak-report-root-path-0.1.3.md` 指出：在当前请求链路中，归属于 `tess_net` 的固定残留主要是**流句柄控制块原生堆泄漏** —— `listener_accept` 等每次连接经 `plugin_alloc_handle` 分配 40 B 控制块，`stream_close` 只写回 `fd = -1` 从不 `free_mem`，导致每连接固定泄漏 40 B（空闲不回落）。本插件 0.1.3 优化：
@@ -63,17 +73,17 @@ src/net/
 deploy/
   build.ps1          打包脚本：仅组织参数并调用 tessc build 编译 .tlb 专用库
 dist/
-  tess.net.0.1.3.tlb 插件专用库（按版本号命名；根 tess.toml [plugins.tess_net] 引用，由 build.ps1 编译；不纳入 Git）
+  tess.net.0.1.4.tlb 插件专用库（按版本号命名；根 tess.toml [plugins.tess_net] 引用，由 build.ps1 编译；不纳入 Git）
 tests/
   net_win_test.tess       Windows 后端源码 API 测试（tessc test）
   net_posix_test.tess     POSIX 后端源码 API 测试（需在 Linux x86-64 上运行）
   net_plugin_smoke.tess   L2 插件导出层冒烟校验程序（tessc run）
 examples/
-  tess.toml           独立示例项目清单（[package]/[build]/[plugins.tess_net]，tlb 引用同目录 tess.net.0.1.3.tlb）
+  tess.toml           独立示例项目清单（[package]/[build]/[plugins.tess_net]，tlb 引用同目录 tess.net.0.1.4.tlb）
   build.ps1           示例构建脚本：校验清单引用的 .tlb 后调用 tessc build 产出独立可执行文件（默认 dist/tess_net_examples.exe）
   src/main.tess       单入口示例宿主（子命令：tcp-server / tcp-client / udp-echo）
   README.md           示例项目运行说明
-  tess.net.0.1.3.tlb  示例项目引用的插件专用库（按宿主平台构建，deploy/build.ps1 -OutputDir examples 产出；不纳入 Git）
+  tess.net.0.1.4.tlb  示例项目引用的插件专用库（按宿主平台构建，deploy/build.ps1 -OutputDir examples 产出；不纳入 Git）
 ```
 
 ## 平台、L2 插件包与导入方式
@@ -91,11 +101,11 @@ Tess 的 `extern "库名"` 是编译期静态绑定（Windows 为 `ws2_32.dll`�
 
 ```toml
 [plugins.tess_net]
-tlb = "dist/tess.net.0.1.3.tlb"   # v0.6.7 插件专用库引用（相对清单目录，不得含 ..）
+tlb = "dist/tess.net.0.1.4.tlb"   # v0.6.7 插件专用库引用（相对清单目录，不得含 ..）
 ```
 
 宿主源码写 `import plugin::tess_net;`，按扁平导出 API 调用（所有调用返回 `Result<T, Error>`，用 `?` 取值）。
-`tlb` 路径不得包含 `..`，因此示例项目在 `examples/` 下维护独立清单 `examples/tess.toml`，引用同目录的 `tess.net.0.1.3.tlb`
+`tlb` 路径不得包含 `..`，因此示例项目在 `examples/` 下维护独立清单 `examples/tess.toml`，引用同目录的 `tess.net.0.1.4.tlb`
 （由 `deploy/build.ps1 -OutputDir examples` 产出或从 `dist/` 复制），在 `examples` 目录下运行示例。
 L2 插件默认 `[build] plugin-mode = "static"`，会把 `.tlb` 中的插件源码解包并直接编入宿主可执行文件（无需再写 `source`/`abi`）；
 `[plugins.<别名>]` 已移除 `path` 字段（v0.6.7 出现即报 `E9004`）。
@@ -123,7 +133,7 @@ import "src/net/posix.tess" as net;  // Linux x86-64
 `deploy/build.ps1` 在 Windows 环境（PowerShell 5.1 / PowerShell 7+，其它平台可用 pwsh）执行打包：
 
 ```powershell
-# 编译 dist/tess.net.<版本号>.tlb（当前版本 0.1.3）
+# 编译 dist/tess.net.<版本号>.tlb（当前版本 0.1.4）
 powershell -File deploy/build.ps1
 
 # 可选参数（目录相对仓库根或绝对路径；平台默认按宿主 OS 自动选择 win / posix）
@@ -134,13 +144,13 @@ powershell -File deploy/build.ps1 -SourceDir src/net -OutputDir dist -Platform w
 
 | 路径 | 说明 |
 | --- | --- |
-| `dist/tess.net.0.1.3.tlb` | 插件专用库（按 `[package].version` 命名；v0.6.7；含 `tlb.json`、ABI、头文件、`plugin.mb` 与源码），脚本唯一目标产物，位于 git 忽略的 `dist/` |
+| `dist/tess.net.0.1.4.tlb` | 插件专用库（按 `[package].version` 命名；v0.6.7；含 `tlb.json`、ABI、头文件、`plugin.mb` 与源码），脚本唯一目标产物，位于 git 忽略的 `dist/` |
 
 打包脚本处理要点：
 
 - 脚本只做**参数组织与 `tessc` 调用**：校验 `tessc` 在 PATH、`tess.toml` 与源码存在，从 `tess.toml` 的 `[package].version`
   读取版本号，自动创建输出目录并清理同名旧 `.tlb`，在仓库根目录执行
-  `tessc build --plugin-mode=dynamic -o dist/tess.net.0.1.3.tlb src/net/tess.net.tess`，输出平台、版本、`.tlb` 路径与字节大小；
+  `tessc build --plugin-mode=dynamic -o dist/tess.net.0.1.4.tlb src/net/tess.net.tess`，输出平台、版本、`.tlb` 路径与字节大小；
 - 不再拷贝 `src/net` 源码、不渲染模板、不生成 `tess.toml`：`src/net/tess.net.tess`、`src/net/common.tess`、
   `src/net/win.tess`、`src/net/posix.tess` 与根 `tess.toml`（`[plugins.tess_net]` 仅写 `tlb = "..."`）均直接维护；
   发布新版本需手工同步 `src/net/tess.net.tess` 的 `package_version`、根 `tess.toml` 的 `[package].version`
@@ -441,7 +451,7 @@ match (r) {
 ## 开发与验证
 
 ```bash
-# 编译 .tlb 专用库（dist/tess.net.0.1.3.tlb）
+# 编译 .tlb 专用库（dist/tess.net.0.1.4.tlb）
 powershell -File deploy/build.ps1
 
 # 格式与静态检查（仓库根目录）
@@ -454,7 +464,7 @@ tessc test tests/net_win_test.tess
 # L2 插件导出层冒烟校验（元数据/工具/解析/TCP 回环/UDP 回环）
 tessc run tests/net_plugin_smoke.tess
 
-# 示例端到端（独立示例项目；先确保 examples/tess.net.0.1.3.tlb 已按宿主平台构建，如 deploy/build.ps1 -OutputDir examples）
+# 示例端到端（独立示例项目；先确保 examples/tess.net.0.1.4.tlb 已按宿主平台构建，如 deploy/build.ps1 -OutputDir examples）
 cd examples
 tessc run src/main.tess -- tcp-server 9000
 tessc run src/main.tess -- tcp-client 127.0.0.1 9000 "hello"
